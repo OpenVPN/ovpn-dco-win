@@ -175,6 +175,14 @@ typedef struct _OVPN_MP_START_VPN_V3 {
     int SocketId;       // out: 0..OVPN_MP_MAX_SOCKETS-1
 } OVPN_MP_START_VPN_V3, * POVPN_MP_START_VPN_V3;
 
+// In front of every control packet a server started with OVPN_IOCTL_MP_START_VPN_V3 reads
+// or writes, in place of the bare SOCKADDR_IN/SOCKADDR_IN6 of OVPN_IOCTL_MP_START_VPN.
+typedef struct _OVPN_MP_CONTROL_HDR_V3 {
+    SOCKADDR_INET Remote;
+    USHORT SocketId;    // read: the socket it arrived on; write: the socket to send from
+    USHORT Reserved;    // 0
+} OVPN_MP_CONTROL_HDR_V3, * POVPN_MP_CONTROL_HDR_V3;
+
 typedef enum {
     OVPN_CMD_DEL_PEER,
     OVPN_CMD_SWAP_KEYS,

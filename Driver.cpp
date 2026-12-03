@@ -236,12 +236,17 @@ OvpnEvtIoWrite(WDFQUEUE queue, WDFREQUEST request, size_t length)
 
     OVPN_TX_BUFFER* txBuf = NULL;
 
-    OvpnSocket* socket = OvpnSocketGet(device);
-    if (socket == NULL) {
-        status = STATUS_INVALID_DEVICE_STATE;
-        LOG_ERROR("TransportSocket is not initialized");
-        WdfRequestCompleteWithInformation(request, status, 0);
-        return;
+    // a multi-socket server names the socket in the header, else it is slot 0
+    BOOLEAN const multiSocket = OvpnSocketIsMultiSocket(device);
+    OvpnSocket* socket = NULL;
+    if (!multiSocket) {
+        socket = OvpnSocketGet(device);
+        if (socket == NULL) {
+            status = STATUS_INVALID_DEVICE_STATE;
+            LOG_ERROR("TransportSocket is not initialized");
+            WdfRequestCompleteWithInformation(request, status, 0);
+            return;
+        }
     }
 
     // get request buffer
@@ -257,7 +262,38 @@ OvpnEvtIoWrite(WDFQUEUE queue, WDFREQUEST request, size_t length)
     // contains peer's remote address
     SOCKADDR_STORAGE sa_st;
 
-    if (device->Mode == OVPN_MODE_MP) {
+    if (multiSocket) {
+        if (bufLen <= sizeof(OVPN_MP_CONTROL_HDR_V3)) {
+            status = STATUS_INVALID_MESSAGE;
+            LOG_ERROR("Message too short", TraceLoggingValue(bufLen, "msgLen"), TraceLoggingValue(sizeof(OVPN_MP_CONTROL_HDR_V3), "minLen"));
+            goto error;
+        }
+
+        POVPN_MP_CONTROL_HDR_V3 hdr = (POVPN_MP_CONTROL_HDR_V3)buf;
+        if ((hdr->Remote.si_family != AF_INET) && (hdr->Remote.si_family != AF_INET6)) {
+            LOG_ERROR("Invalid address family", TraceLoggingValue(hdr->Remote.si_family, "AF"));
+            status = STATUS_INVALID_ADDRESS;
+            goto error;
+        }
+
+        if (hdr->Reserved != 0) {
+            LOG_ERROR("Reserved header field is not zero", TraceLoggingValue(hdr->Reserved, "reserved"));
+            status = STATUS_INVALID_PARAMETER;
+            goto error;
+        }
+
+        socket = OvpnSocketGetById(device, hdr->SocketId);
+        if (socket == NULL) {
+            LOG_ERROR("No such socket", TraceLoggingValue(hdr->SocketId, "id"));
+            status = STATUS_INVALID_PARAMETER;
+            goto error;
+        }
+
+        sa = (PSOCKADDR)&hdr->Remote;
+        buf = (char*)buf + sizeof(OVPN_MP_CONTROL_HDR_V3);
+        bufLen -= sizeof(OVPN_MP_CONTROL_HDR_V3);
+    }
+    else if (device->Mode == OVPN_MODE_MP) {
         // buffer is prepended with SOCKADDR
 
         sa = (PSOCKADDR)buf;

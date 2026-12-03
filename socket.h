@@ -58,6 +58,10 @@ struct OvpnSocket
 	// its slot on the device; set before WSK can call back
 	UCHAR Id;
 
+	// added with OVPN_IOCTL_MP_START_VPN_V3, so its control packets carry
+	// OVPN_MP_CONTROL_HDR_V3; set before WSK can call back
+	BOOLEAN MultiSocket;
+
 	OvpnSocketTcpState TcpState;
 
 	// What keeps this socket open: the device's slot while it is the current one, and
@@ -115,6 +119,15 @@ OvpnSocketReleaseNoBlock(_In_opt_ OvpnSocket* sock);
 _Must_inspect_result_
 OvpnSocket*
 OvpnSocketGet(_In_ OVPN_DEVICE* device);
+
+// The same for any slot; NULL for an empty slot or an id out of range.
+_Must_inspect_result_
+OvpnSocket*
+OvpnSocketGetById(_In_ OVPN_DEVICE* device, ULONG id);
+
+// Whether the session was started with OVPN_IOCTL_MP_START_VPN_V3.
+BOOLEAN
+OvpnSocketIsMultiSocket(_In_ OVPN_DEVICE* device);
 
 // Makes this the socket in slot 0, letting go of the one it had.
 _IRQL_requires_max_(DISPATCH_LEVEL)

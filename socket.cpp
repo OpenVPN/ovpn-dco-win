@@ -118,9 +118,12 @@ done:
 
 static
 VOID
-OvpnSocketControlPacketReceived(_In_ POVPN_DEVICE device, _In_reads_(len) PUCHAR buf, SIZE_T len, _In_opt_ PSOCKADDR remote)
+OvpnSocketControlPacketReceived(_In_ OvpnSocket* sock, _In_reads_(len) PUCHAR buf, SIZE_T len, _In_opt_ PSOCKADDR remote)
 {
+    POVPN_DEVICE device = sock->Device;
     SIZE_T hdrLen = 0, totalLen = len;
+    PVOID hdr = remote;
+    OVPN_MP_CONTROL_HDR_V3 hdrV3;
 
     // in UDP and MP mode we prepend CC packet with remote sockaddr before pushing it to userspace
     if (device->Mode == OVPN_MODE_MP && remote != NULL) {
@@ -138,6 +141,16 @@ OvpnSocketControlPacketReceived(_In_ POVPN_DEVICE device, _In_reads_(len) PUCHAR
             InterlockedIncrementNoFence(&device->Stats.LostInControlPackets);
             return;
         }
+
+        // a multi-socket server also learns which socket it came in on
+        if (sock->MultiSocket) {
+            RtlZeroMemory(&hdrV3, sizeof(hdrV3));
+            RtlCopyMemory(&hdrV3.Remote, remote, hdrLen);
+            hdrV3.SocketId = sock->Id;
+            hdr = &hdrV3;
+            hdrLen = sizeof(hdrV3);
+        }
+
         totalLen += hdrLen;
     }
 
@@ -155,8 +168,8 @@ OvpnSocketControlPacketReceived(_In_ POVPN_DEVICE device, _In_reads_(len) PUCHAR
         if (NT_SUCCESS(status)) {
 
             if (hdrLen > 0) {
-                // prepend with sockaddr
-                RtlCopyMemory(readBuffer, remote, hdrLen);
+                // prepend with the header
+                RtlCopyMemory(readBuffer, hdr, hdrLen);
             }
 
             // copy control packet payload
@@ -197,8 +210,8 @@ OvpnSocketControlPacketReceived(_In_ POVPN_DEVICE device, _In_reads_(len) PUCHAR
     }
 
     if (hdrLen > 0) {
-        // prepend with sockaddr
-        RtlCopyMemory(OvpnBufferPut(buffer, hdrLen), remote, hdrLen);
+        // prepend with the header
+        RtlCopyMemory(OvpnBufferPut(buffer, hdrLen), hdr, hdrLen);
     }
 
     // copy control packet payload
@@ -425,8 +438,10 @@ OvpnSocketDataPacketDeliver(OVPN_DEVICE* device, OVPN_RX_BUFFER* buffer)
 }
 
 VOID
-OvpnSocketProcessIncomingPacket(_In_ POVPN_DEVICE device, _In_reads_(packetLength) PUCHAR buf, SIZE_T packetLength, BOOLEAN irqlDispatch, _In_opt_ PSOCKADDR remoteAddr)
+OvpnSocketProcessIncomingPacket(_In_ OvpnSocket* sock, _In_reads_(packetLength) PUCHAR buf, SIZE_T packetLength, BOOLEAN irqlDispatch, _In_opt_ PSOCKADDR remoteAddr)
 {
+    POVPN_DEVICE device = sock->Device;
+
     if (packetLength < OVPN_DATA_V2_LEN) {
         LOG_ERROR("Packet too short", TraceLoggingValue(packetLength, "len"));
         return;
@@ -438,7 +453,7 @@ OvpnSocketProcessIncomingPacket(_In_ POVPN_DEVICE device, _In_reads_(packetLengt
         OvpnSocketDataPacketReceived(device, peerId, buf, packetLength, irqlDispatch, remoteAddr);
     }
     else {
-        OvpnSocketControlPacketReceived(device, buf, packetLength, remoteAddr);
+        OvpnSocketControlPacketReceived(sock, buf, packetLength, remoteAddr);
     }
 }
 
@@ -542,7 +557,7 @@ OvpnSocketUdpReceiveFromEvent(_In_ PVOID socketContext, ULONG flags, _In_opt_ PW
             buf = packetBuf;
         }
 
-        OvpnSocketProcessIncomingPacket(device, buf, length,
+        OvpnSocketProcessIncomingPacket(sock, buf, length,
             flags & WSK_FLAG_AT_DISPATCH_LEVEL,
             dataIndication->RemoteAddress);
 
@@ -642,7 +657,7 @@ OvpnSocketTcpReceiveEvent(_In_opt_ PVOID socketContext, _In_ ULONG flags, _In_op
                             buf = tcpState->PacketBuf;
                         }
 
-                        OvpnSocketProcessIncomingPacket(device, buf, tcpState->PacketLength, flags & WSK_FLAG_AT_DISPATCH_LEVEL, NULL);
+                        OvpnSocketProcessIncomingPacket(sock, buf, tcpState->PacketLength, flags & WSK_FLAG_AT_DISPATCH_LEVEL, NULL);
 
                         mdlDataLen -= bytesRemained;
                         dataIndicationLen -= bytesRemained;
@@ -1071,11 +1086,15 @@ OvpnSocketReleaseNoBlock(OvpnSocket* sock)
 
 _Use_decl_annotations_
 OvpnSocket*
-OvpnSocketGet(OVPN_DEVICE* device)
+OvpnSocketGetById(OVPN_DEVICE* device, ULONG id)
 {
+    if (id >= OVPN_SOCKET_SLOTS) {
+        return NULL;
+    }
+
     KIRQL kirql = ExAcquireSpinLockShared(&device->SpinLock);
 
-    OvpnSocket* sock = device->SocketSlots[0];
+    OvpnSocket* sock = device->SocketSlots[id];
     if (sock != NULL) {
         OvpnSocketReference(sock);
     }
@@ -1083,6 +1102,13 @@ OvpnSocketGet(OVPN_DEVICE* device)
     ExReleaseSpinLockShared(&device->SpinLock, kirql);
 
     return sock;
+}
+
+_Use_decl_annotations_
+OvpnSocket*
+OvpnSocketGet(OVPN_DEVICE* device)
+{
+    return OvpnSocketGetById(device, 0);
 }
 
 _Use_decl_annotations_
@@ -1135,6 +1161,17 @@ OvpnSocketRetireAll(OVPN_DEVICE* device)
     for (ULONG i = 0; i < OVPN_SOCKET_SLOTS; i++) {
         OvpnSocketRelease(previous[i]);
     }
+}
+
+_Use_decl_annotations_
+BOOLEAN
+OvpnSocketIsMultiSocket(OVPN_DEVICE* device)
+{
+    KIRQL kirql = ExAcquireSpinLockShared(&device->SpinLock);
+    BOOLEAN const multi = device->MultiSocket;
+    ExReleaseSpinLockShared(&device->SpinLock, kirql);
+
+    return multi;
 }
 
 _Use_decl_annotations_
@@ -1212,6 +1249,7 @@ OvpnSocketCreate(OVPN_DEVICE* device, UCHAR id, ADDRESS_FAMILY addrFamily, BOOLE
 
     newSock->Device = device;
     newSock->Id = id;
+    newSock->MultiSocket = OvpnSocketIsMultiSocket(device);
     newSock->Tcp = tcp;
     newSock->Refs = 1;
 
