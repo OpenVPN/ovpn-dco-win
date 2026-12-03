@@ -117,6 +117,15 @@ struct OVPN_DEVICE {
     _Guarded_by_(SpinLock)
     OvpnSocket* SocketSlots[OVPN_SOCKET_SLOTS];
 
+    // the id the next OVPN_IOCTL_MP_START_VPN_V3 gets; ids are not reused until the
+    // session ends, so one whose socket failed to open stays unused
+    _Guarded_by_(SpinLock)
+    UCHAR NextSocketId;
+
+    // set by the first OVPN_IOCTL_MP_START_VPN_V3 of a session, which can then add more
+    _Guarded_by_(SpinLock)
+    BOOLEAN MultiSocket;
+
     // Every socket is created under this and releases it once it is closed and gone.
     // A socket now outlives the session that opened it, and WSK can call back into
     // this image for as long as one exists, so removal has to wait for them.

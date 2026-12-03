@@ -162,6 +162,19 @@ typedef struct _OVPN_MP_START_VPN {
     int IPv6Only;
 } OVPN_MP_START_VPN, * POVPN_MP_START_VPN;
 
+// A server can have up to this many sockets, each added with OVPN_IOCTL_MP_START_VPN_V3.
+#define OVPN_MP_MAX_SOCKETS 8
+
+typedef struct _OVPN_MP_START_VPN_V3 {
+    union {
+        SOCKADDR_IN Addr4;
+        SOCKADDR_IN6 Addr6;
+    } ListenAddress;
+    int IPv6Only;
+    OVPN_PROTO Proto;   // OVPN_PROTO_UDP only, for now
+    int SocketId;       // out: 0..OVPN_MP_MAX_SOCKETS-1
+} OVPN_MP_START_VPN_V3, * POVPN_MP_START_VPN_V3;
+
 typedef enum {
     OVPN_CMD_DEL_PEER,
     OVPN_CMD_SWAP_KEYS,
@@ -229,3 +242,5 @@ typedef struct _OVPN_GET_PEER_STATS {
 #define OVPN_IOCTL_MP_DEL_IROUTE CTL_CODE(FILE_DEVICE_UNKNOWN, 18, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 #define OVPN_IOCTL_GET_PEER_STATS CTL_CODE(FILE_DEVICE_UNKNOWN, 19, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+#define OVPN_IOCTL_MP_START_VPN_V3 CTL_CODE(FILE_DEVICE_UNKNOWN, 20, METHOD_BUFFERED, FILE_ANY_ACCESS)

@@ -25,11 +25,12 @@
 #include <wdf.h>
 
 #include "bufferpool.h"
+#include "uapi\ovpn-dco.h"
 
 struct OVPN_DEVICE;
 
 // how many sockets a device can have at once
-#define OVPN_SOCKET_SLOTS 8
+#define OVPN_SOCKET_SLOTS OVPN_MP_MAX_SOCKETS
 
 struct OvpnSocketTcpState
 {
@@ -53,6 +54,9 @@ struct OvpnSocket
 
 	BOOLEAN Tcp;
 	PWSK_SOCKET Socket;
+
+	// its slot on the device; set before WSK can call back
+	UCHAR Id;
 
 	OvpnSocketTcpState TcpState;
 
@@ -87,7 +91,7 @@ struct OvpnSocket
 _Must_inspect_result_
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS
-OvpnSocketCreate(_In_ OVPN_DEVICE* device, ADDRESS_FAMILY addrFamily, BOOLEAN tcp,
+OvpnSocketCreate(_In_ OVPN_DEVICE* device, UCHAR id, ADDRESS_FAMILY addrFamily, BOOLEAN tcp,
 	_In_ PSOCKADDR localAddr, _In_opt_ PSOCKADDR remoteAddr, SIZE_T remoteAddrSize,
 	BOOLEAN ipv6only, _Outptr_ OvpnSocket** sock);
 
@@ -116,6 +120,17 @@ OvpnSocketGet(_In_ OVPN_DEVICE* device);
 _IRQL_requires_max_(DISPATCH_LEVEL)
 VOID
 OvpnSocketPublish(_In_ OVPN_DEVICE* device, _In_opt_ OvpnSocket* sock);
+
+// The next free id for a socket of a multi-socket server. Fails when all are used, or
+// when the session already has a socket the single-socket way.
+_Must_inspect_result_
+NTSTATUS
+OvpnSocketReserveId(_In_ OVPN_DEVICE* device, _Out_ UCHAR* id);
+
+// Puts a socket into the slot its id reserved, with a reference of the slot's own.
+_Must_inspect_result_
+NTSTATUS
+OvpnSocketInstall(_In_ OVPN_DEVICE* device, _In_ OvpnSocket* sock);
 
 // Empties every slot, for a session that is going away.
 _IRQL_requires_max_(DISPATCH_LEVEL)

@@ -1127,6 +1127,8 @@ OvpnSocketRetireAll(OVPN_DEVICE* device)
             WriteNoFence(&previous[i]->Retired, 1);
         }
     }
+    device->NextSocketId = 0;
+    device->MultiSocket = FALSE;
     ExReleaseSpinLockExclusive(&device->SpinLock, kirql);
 
     // whoever is still sending over them keeps them alive until they are done
@@ -1150,7 +1152,54 @@ OvpnSocketAny(OVPN_DEVICE* device)
 
 _Use_decl_annotations_
 NTSTATUS
-OvpnSocketCreate(OVPN_DEVICE* device, ADDRESS_FAMILY addrFamily, BOOLEAN tcp, PSOCKADDR localAddr,
+OvpnSocketReserveId(OVPN_DEVICE* device, UCHAR* id)
+{
+    NTSTATUS status = STATUS_SUCCESS;
+
+    KIRQL kirql = ExAcquireSpinLockExclusive(&device->SpinLock);
+    if (!device->MultiSocket && (device->SocketSlots[0] != NULL)) {
+        status = STATUS_INVALID_DEVICE_STATE;
+    }
+    else if (device->NextSocketId >= OVPN_SOCKET_SLOTS) {
+        status = STATUS_TOO_MANY_ADDRESSES;
+    }
+    else {
+        device->MultiSocket = TRUE;
+        *id = device->NextSocketId++;
+    }
+    ExReleaseSpinLockExclusive(&device->SpinLock, kirql);
+
+    return status;
+}
+
+_Use_decl_annotations_
+NTSTATUS
+OvpnSocketInstall(OVPN_DEVICE* device, OvpnSocket* sock)
+{
+    NTSTATUS status = STATUS_SUCCESS;
+
+    OvpnSocketReference(sock);
+
+    // the session may have ended since the id was reserved
+    KIRQL kirql = ExAcquireSpinLockExclusive(&device->SpinLock);
+    if (device->MultiSocket && (sock->Id < device->NextSocketId) && (device->SocketSlots[sock->Id] == NULL)) {
+        device->SocketSlots[sock->Id] = sock;
+    }
+    else {
+        status = STATUS_CANCELLED;
+    }
+    ExReleaseSpinLockExclusive(&device->SpinLock, kirql);
+
+    if (!NT_SUCCESS(status)) {
+        OvpnSocketRelease(sock);
+    }
+
+    return status;
+}
+
+_Use_decl_annotations_
+NTSTATUS
+OvpnSocketCreate(OVPN_DEVICE* device, UCHAR id, ADDRESS_FAMILY addrFamily, BOOLEAN tcp, PSOCKADDR localAddr,
     PSOCKADDR remoteAddr, SIZE_T remoteAddrSize, BOOLEAN ipv6only, OvpnSocket** sock)
 {
     *sock = NULL;
@@ -1162,6 +1211,7 @@ OvpnSocketCreate(OVPN_DEVICE* device, ADDRESS_FAMILY addrFamily, BOOLEAN tcp, PS
     }
 
     newSock->Device = device;
+    newSock->Id = id;
     newSock->Tcp = tcp;
     newSock->Refs = 1;
 

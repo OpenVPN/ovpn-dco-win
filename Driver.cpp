@@ -413,6 +413,7 @@ OvpnDeviceCheckMode(OVPN_MODE mode, ULONG code)
         switch (code) {
         // those IOCTLs are for MP mode
         case OVPN_IOCTL_MP_START_VPN:
+        case OVPN_IOCTL_MP_START_VPN_V3:
         case OVPN_IOCTL_MP_NEW_PEER:
         case OVPN_IOCTL_MP_SET_PEER:
         case OVPN_IOCTL_MP_DEL_PEER:
@@ -515,7 +516,14 @@ OvpnMPStartVPN(POVPN_DEVICE device, WDFREQUEST request, ULONG_PTR* bytesReturned
     LOG_ENTER();
 
     KIRQL kirql = ExAcquireSpinLockExclusive(&device->SpinLock);
-    if (device->SocketSlots[0] != NULL) {
+    if (device->MultiSocket) {
+        ExReleaseSpinLockExclusive(&device->SpinLock, kirql);
+
+        status = STATUS_INVALID_DEVICE_STATE;
+
+        goto done;
+    }
+    else if (device->SocketSlots[0] != NULL) {
         ExReleaseSpinLockExclusive(&device->SpinLock, kirql);
 
         status = STATUS_ALREADY_INITIALIZED;
@@ -540,7 +548,7 @@ OvpnMPStartVPN(POVPN_DEVICE device, WDFREQUEST request, ULONG_PTR* bytesReturned
         OvpnSocket* socket = NULL;
 
         // Bind to the address provided
-        status = OvpnSocketCreate(device, addrIn->ListenAddress.Addr4.sin_family, FALSE,
+        status = OvpnSocketCreate(device, 0, addrIn->ListenAddress.Addr4.sin_family, FALSE,
             (PSOCKADDR)&addrIn->ListenAddress, NULL, 0,
             addrIn->IPv6Only > 0 ? TRUE : FALSE, &socket);
         if (!NT_SUCCESS(status)) {
@@ -562,6 +570,64 @@ OvpnMPStartVPN(POVPN_DEVICE device, WDFREQUEST request, ULONG_PTR* bytesReturned
     }
 
 done:
+    LOG_EXIT();
+
+    return status;
+}
+
+// Adds one socket to a multi-socket server. Called once per socket; each gets the next id.
+_Must_inspect_result_
+_IRQL_requires_(PASSIVE_LEVEL)
+_IRQL_requires_same_
+static NTSTATUS
+OvpnMPStartVPNV3(POVPN_DEVICE device, WDFREQUEST request, ULONG_PTR* bytesReturned)
+{
+    LOG_ENTER();
+
+    NTSTATUS status;
+    OvpnSocket* socket = NULL;
+    UCHAR id = 0;
+
+    POVPN_MP_START_VPN_V3 in = NULL;
+    GOTO_IF_NOT_NT_SUCCESS(done, status, WdfRequestRetrieveInputBuffer(request, sizeof(OVPN_MP_START_VPN_V3), (PVOID*)&in, NULL));
+
+    POVPN_MP_START_VPN_V3 out = NULL;
+    GOTO_IF_NOT_NT_SUCCESS(done, status, WdfRequestRetrieveOutputBuffer(request, sizeof(OVPN_MP_START_VPN_V3), (PVOID*)&out, NULL));
+
+    ADDRESS_FAMILY const af = in->ListenAddress.Addr4.sin_family;
+    if ((af != AF_INET) && (af != AF_INET6)) {
+        status = STATUS_INVALID_DEVICE_REQUEST;
+        LOG_ERROR("Unknown address family in ListenAddress", TraceLoggingValue(af, "AF"));
+        goto done;
+    }
+
+    if (in->Proto != OVPN_PROTO_UDP) {
+        status = STATUS_NOT_SUPPORTED;
+        LOG_ERROR("Only UDP sockets can be added", TraceLoggingValue((int)in->Proto, "proto"));
+        goto done;
+    }
+
+    GOTO_IF_NOT_NT_SUCCESS(done, status, OvpnSocketReserveId(device, &id));
+
+    status = OvpnSocketCreate(device, id, af, FALSE, (PSOCKADDR)&in->ListenAddress, NULL, 0,
+        in->IPv6Only > 0 ? TRUE : FALSE, &socket);
+    if (!NT_SUCCESS(status)) {
+        LOG_ERROR("Socket create failed", TraceLoggingNTStatus(status, "status"), TraceLoggingValue(id, "id"));
+        goto done;
+    }
+
+    GOTO_IF_NOT_NT_SUCCESS(done, status, OvpnSocketInstall(device, socket));
+
+    LOG_INFO("Socket added", TraceLoggingValue(id, "id"), TraceLoggingValue(af, "AF"));
+
+    // in and out are the same system buffer
+    out->SocketId = id;
+    *bytesReturned = sizeof(OVPN_MP_START_VPN_V3);
+
+done:
+    // the slot holds it now, or nothing does and this closes it
+    OvpnSocketRelease(socket);
+
     LOG_EXIT();
 
     return status;
@@ -739,6 +805,10 @@ OvpnEvtIoDeviceControl(WDFQUEUE queue, WDFREQUEST request, size_t outputBufferLe
 
     case OVPN_IOCTL_MP_START_VPN:
         status = OvpnMPStartVPN(device, request, &bytesReturned);
+        break;
+
+    case OVPN_IOCTL_MP_START_VPN_V3:
+        status = OvpnMPStartVPNV3(device, request, &bytesReturned);
         break;
 
     case OVPN_IOCTL_MP_NEW_PEER:
