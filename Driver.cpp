@@ -451,6 +451,7 @@ OvpnDeviceCheckMode(OVPN_MODE mode, ULONG code)
         case OVPN_IOCTL_MP_START_VPN:
         case OVPN_IOCTL_MP_START_VPN_V3:
         case OVPN_IOCTL_MP_NEW_PEER:
+        case OVPN_IOCTL_MP_NEW_PEER_V3:
         case OVPN_IOCTL_MP_SET_PEER:
         case OVPN_IOCTL_MP_DEL_PEER:
         case OVPN_IOCTL_MP_SWAP_KEYS:
@@ -849,6 +850,10 @@ OvpnEvtIoDeviceControl(WDFQUEUE queue, WDFREQUEST request, size_t outputBufferLe
 
     case OVPN_IOCTL_MP_NEW_PEER:
         status = OvpnMPPeerNew(device, request);
+        break;
+
+    case OVPN_IOCTL_MP_NEW_PEER_V3:
+        status = OvpnMPPeerNewV3(device, request);
         break;
 
     case OVPN_IOCTL_MP_SET_PEER:

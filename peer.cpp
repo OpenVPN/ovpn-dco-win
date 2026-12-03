@@ -598,9 +598,12 @@ done:
     return status;
 }
 
-_Use_decl_annotations_
+// Adds a server's peer that sends over the socket with this id.
+_Must_inspect_result_
+_IRQL_requires_(PASSIVE_LEVEL)
+static
 NTSTATUS
-OvpnMPPeerNew(POVPN_DEVICE device, WDFREQUEST request)
+OvpnMPPeerAdd(_In_ POVPN_DEVICE device, _In_ const OVPN_MP_NEW_PEER* peer, ULONG socketId)
 {
     LOG_ENTER();
 
@@ -608,10 +611,7 @@ OvpnMPPeerNew(POVPN_DEVICE device, WDFREQUEST request)
 
     NTSTATUS status = STATUS_SUCCESS;
 
-    POVPN_MP_NEW_PEER peer;
     OvpnPeerContext* peerCtx = nullptr;
-
-    GOTO_IF_NOT_NT_SUCCESS(done, status, WdfRequestRetrieveInputBuffer(request, sizeof(OVPN_MP_NEW_PEER), (PVOID*)&peer, nullptr));
 
     // check if we already have a peer with the same peer-id
     peerCtx = OvpnFindPeer(device, peer->PeerId, FALSE);
@@ -642,10 +642,10 @@ OvpnMPPeerNew(POVPN_DEVICE device, WDFREQUEST request)
     }
 
     // the socket it sends over, held for as long as the peer lives
-    peerCtx->Socket = OvpnSocketGet(device);
+    peerCtx->Socket = OvpnSocketGetById(device, socketId);
     if (peerCtx->Socket == NULL) {
-        status = STATUS_INVALID_DEVICE_STATE;
-        LOG_ERROR("No listening socket");
+        status = (socketId == 0) ? STATUS_INVALID_DEVICE_STATE : STATUS_INVALID_PARAMETER;
+        LOG_ERROR("No such socket", TraceLoggingValue(socketId, "id"));
         goto done;
     }
 
@@ -710,6 +710,38 @@ done:
     LOG_EXIT();
 
     return status;
+}
+
+_Use_decl_annotations_
+NTSTATUS
+OvpnMPPeerNew(POVPN_DEVICE device, WDFREQUEST request)
+{
+    POVPN_MP_NEW_PEER peer;
+    NTSTATUS status = WdfRequestRetrieveInputBuffer(request, sizeof(OVPN_MP_NEW_PEER), (PVOID*)&peer, nullptr);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    // the first socket, which is the only one a single-socket server has
+    return OvpnMPPeerAdd(device, peer, 0);
+}
+
+_Use_decl_annotations_
+NTSTATUS
+OvpnMPPeerNewV3(POVPN_DEVICE device, WDFREQUEST request)
+{
+    POVPN_MP_NEW_PEER_V3 peer;
+    NTSTATUS status = WdfRequestRetrieveInputBuffer(request, sizeof(OVPN_MP_NEW_PEER_V3), (PVOID*)&peer, nullptr);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    if ((peer->SocketId < 0) || (peer->SocketId >= OVPN_MP_MAX_SOCKETS)) {
+        LOG_ERROR("Socket id out of range", TraceLoggingValue(peer->SocketId, "id"));
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    return OvpnMPPeerAdd(device, &peer->V1, (ULONG)peer->SocketId);
 }
 
 VOID OvpnPeerSetDoWork(OvpnPeerContext *peer, LONG keepaliveInterval, LONG keepaliveTimeout, LONG mss)

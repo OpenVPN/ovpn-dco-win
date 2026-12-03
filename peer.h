@@ -144,6 +144,12 @@ _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS
 OvpnMPPeerNew(_In_ POVPN_DEVICE device, WDFREQUEST request);
 
+// OvpnMPPeerNew for a multi-socket server: the request names the socket the peer sends over.
+_Must_inspect_result_
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+OvpnMPPeerNewV3(_In_ POVPN_DEVICE device, WDFREQUEST request);
+
 _Must_inspect_result_
 _Requires_exclusive_lock_held_(device->SpinLock)
 NTSTATUS
