@@ -234,8 +234,10 @@ OvpnSocketControlPacketReceived(_In_ OvpnSocket* sock, _In_reads_(len) PUCHAR bu
 }
 
 static
-VOID OvpnSocketDataPacketReceived(_In_ POVPN_DEVICE device, UINT32 peerId, _In_reads_(len) PUCHAR cipherTextBuf, SIZE_T len, BOOLEAN dpc, _In_opt_ PSOCKADDR remoteAddr)
+VOID OvpnSocketDataPacketReceived(_In_ OvpnSocket* sock, UINT32 peerId, _In_reads_(len) PUCHAR cipherTextBuf, SIZE_T len, BOOLEAN dpc, _In_opt_ PSOCKADDR remoteAddr)
 {
+    POVPN_DEVICE device = sock->Device;
+
     InterlockedExchangeAddNoFence64(&device->Stats.TransportBytesReceived, len);
 
     OvpnPeerContext* peer = OvpnFindPeer(device, peerId, dpc);
@@ -278,7 +280,8 @@ VOID OvpnSocketDataPacketReceived(_In_ POVPN_DEVICE device, UINT32 peerId, _In_r
     buffer->Peer = peer;
 
     buffer->Remote.si_family = AF_UNSPEC;
-    if ((remoteAddr != nullptr) && (device->Mode == OVPN_MODE_MP)) {
+    // a peer floats only within its own socket: it cannot answer from another one
+    if ((remoteAddr != nullptr) && (device->Mode == OVPN_MODE_MP) && (peer->Socket == sock)) {
         if (remoteAddr->sa_family == AF_INET) {
             RtlCopyMemory(&buffer->Remote, remoteAddr, sizeof(SOCKADDR_IN));
         }
@@ -440,8 +443,6 @@ OvpnSocketDataPacketDeliver(OVPN_DEVICE* device, OVPN_RX_BUFFER* buffer)
 VOID
 OvpnSocketProcessIncomingPacket(_In_ OvpnSocket* sock, _In_reads_(packetLength) PUCHAR buf, SIZE_T packetLength, BOOLEAN irqlDispatch, _In_opt_ PSOCKADDR remoteAddr)
 {
-    POVPN_DEVICE device = sock->Device;
-
     if (packetLength < OVPN_DATA_V2_LEN) {
         LOG_ERROR("Packet too short", TraceLoggingValue(packetLength, "len"));
         return;
@@ -450,7 +451,7 @@ OvpnSocketProcessIncomingPacket(_In_ OvpnSocket* sock, _In_reads_(packetLength) 
     UCHAR op = RtlUlongByteSwap(*(ULONG*)(buf)) >> 24;
     if (OvpnCryptoOpcodeExtract(op) == OVPN_OP_DATA_V2) {
         UINT32 peerId = RtlUlongByteSwap(*(ULONG*)(buf)) & OVPN_PEER_ID_MASK;
-        OvpnSocketDataPacketReceived(device, peerId, buf, packetLength, irqlDispatch, remoteAddr);
+        OvpnSocketDataPacketReceived(sock, peerId, buf, packetLength, irqlDispatch, remoteAddr);
     }
     else {
         OvpnSocketControlPacketReceived(sock, buf, packetLength, remoteAddr);
