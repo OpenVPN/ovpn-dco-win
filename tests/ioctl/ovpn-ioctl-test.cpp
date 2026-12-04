@@ -55,6 +55,8 @@
 
 #define DEVICE_PATH "\\\\.\\ovpn-dco"
 
+struct Counters;
+
 struct IoctlDef {
     DWORD       code;
     const char* name;
@@ -63,7 +65,11 @@ struct IoctlDef {
     bool        mpOnly;
     bool        p2pOnly;
     bool        blocking;   // may not complete until something else happens
+    void        (*values)(HANDLE h, Counters& c);   // its own value mutations, if any
 };
+
+static void mutate_start_vpn_v3(HANDLE h, Counters& c);
+static void mutate_new_peer_v3(HANDLE h, Counters& c);
 
 // Sizes are what the driver retrieves with WdfRequestRetrieveInputBuffer, so a mutation
 // that shortens the buffer should be refused rather than read past.
@@ -87,6 +93,8 @@ static const IoctlDef kIoctls[] = {
     { OVPN_IOCTL_MP_ADD_IROUTE, "MP_ADD_IROUTE", sizeof(OVPN_MP_IROUTE),      0,                        true,  false, false },
     { OVPN_IOCTL_MP_DEL_IROUTE, "MP_DEL_IROUTE", sizeof(OVPN_MP_IROUTE),      0,                        true,  false, false },
     { OVPN_IOCTL_GET_PEER_STATS,"GET_PEER_STATS",sizeof(OVPN_GET_PEER_STATS), sizeof(OVPN_PEER_STATS),  true,  false, false },
+    { OVPN_IOCTL_MP_START_VPN_V3,"MP_START_VPN_V3",sizeof(OVPN_MP_START_VPN_V3), sizeof(OVPN_MP_START_VPN_V3), true, false, false, mutate_start_vpn_v3 },
+    { OVPN_IOCTL_MP_NEW_PEER_V3,"MP_NEW_PEER_V3", sizeof(OVPN_MP_NEW_PEER_V3),  0,                        true,  false, false, mutate_new_peer_v3 },
 };
 
 static const size_t kIoctlCount = sizeof(kIoctls) / sizeof(kIoctls[0]);
@@ -253,6 +261,11 @@ static void mutate_pointers(HANDLE h, const IoctlDef& def, Counters& c)
 // what happened instead of deciding.
 static void mutate_values(HANDLE h, const IoctlDef& def, Counters& c)
 {
+    if (def.values != NULL) {
+        def.values(h, c);
+        return;
+    }
+
     if (def.code == OVPN_IOCTL_SET_MODE) {
         for (int m = -1; m <= 3; m++) {
             OVPN_SET_MODE sm;
@@ -385,6 +398,60 @@ static void fill_sockaddr(SOCKADDR_IN* sa, ULONG addr, USHORT port)
     sa->sin_family = AF_INET;
     sa->sin_port = htons(port);
     sa->sin_addr.s_addr = htonl(addr);
+}
+
+static void tally(Counters& c, DWORD err)
+{
+    c.calls++;
+    if (err == CALL_PENDED) c.pended++; else if (err) c.refused++; else c.accepted++;
+}
+
+// Only UDP may be added; a socket id returned must be one OVPN_MP_MAX_SOCKETS allows.
+static void mutate_start_vpn_v3(HANDLE h, Counters& c)
+{
+    const int protos[] = { -1, OVPN_PROTO_UDP, OVPN_PROTO_TCP, 2, 0x7FFFFFFF };
+    for (int proto : protos) {
+        OVPN_MP_START_VPN_V3 sv, out;
+        memset(&sv, 0, sizeof(sv));
+        memset(&out, 0, sizeof(out));
+        fill_sockaddr((SOCKADDR_IN*)&sv.ListenAddress, 0x7F000001, 0);
+        sv.Proto = (OVPN_PROTO)proto;
+        DWORD err = call(h, OVPN_IOCTL_MP_START_VPN_V3, &sv, sizeof(sv), &out, sizeof(out));
+        tally(c, err);
+        if (!err && proto != OVPN_PROTO_UDP)
+            printf("  ! MP_START_VPN_V3 accepted proto %d\n", proto);
+        if (!err && (out.SocketId < 0 || out.SocketId >= OVPN_MP_MAX_SOCKETS))
+            printf("  ! MP_START_VPN_V3 returned socket id %d\n", out.SocketId);
+    }
+}
+
+// Socket ids either side of the range, and the sockaddr families the V1 part carries.
+static void mutate_new_peer_v3(HANDLE h, Counters& c)
+{
+    const int ids[] = { -1, 0, OVPN_MP_MAX_SOCKETS - 1, OVPN_MP_MAX_SOCKETS, 0x7FFFFFFF, (int)0x80000000 };
+    int peerId = 1000;
+    for (int id : ids) {
+        OVPN_MP_NEW_PEER_V3 np;
+        memset(&np, 0, sizeof(np));
+        fill_sockaddr((SOCKADDR_IN*)&np.V1.Local, 0, 0);
+        fill_sockaddr((SOCKADDR_IN*)&np.V1.Remote, 0x7F000001, (USHORT)(40000 + peerId));
+        np.V1.PeerId = peerId++;
+        np.SocketId = id;
+        DWORD err = call(h, OVPN_IOCTL_MP_NEW_PEER_V3, &np, sizeof(np), NULL, 0);
+        tally(c, err);
+        if (!err && (id < 0 || id >= OVPN_MP_MAX_SOCKETS))
+            printf("  ! MP_NEW_PEER_V3 accepted socket id %d\n", id);
+    }
+
+    const unsigned short families[] = { 0, AF_INET, AF_INET6, AF_UNIX, 0xFFFF, 1234 };
+    for (unsigned short family : families) {
+        OVPN_MP_NEW_PEER_V3 np;
+        memset(&np, 0, sizeof(np));
+        np.V1.Local.Addr4.sin_family = family;
+        np.V1.Remote.Addr4.sin_family = family;
+        np.V1.PeerId = peerId++;
+        tally(c, call(h, OVPN_IOCTL_MP_NEW_PEER_V3, &np, sizeof(np), NULL, 0));
+    }
 }
 
 // ReadFile and WriteFile on the device, with the same deadline the ioctls get. A read
