@@ -94,6 +94,9 @@ $modes = @(
     @{ Name = 'unknown';     Args = @('--mode', 'unknown') }
     @{ Name = 'mutate';      Args = @('--mode', 'mutate') }
     @{ Name = 'mutate-p2p';  Args = @('--mode', 'mutate-p2p') }
+    # asserts: two sockets, control framing, a peer bound to socket 1, float within it
+    # and none across; uses Port and Port+1
+    @{ Name = 'multisocket'; Args = @('--mode', 'multisocket', '--port', "$Port") }
     @{ Name = 'churn';       Args = @('--mode', 'churn', '--seconds', "$Seconds", '--port', "$Port") }
     # Last, because a driver that still sends under the device lock hangs the machine
     # here rather than failing: the run ends with the box gone, which is the finding.

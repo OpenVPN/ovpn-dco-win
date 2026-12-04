@@ -17,6 +17,9 @@
 #include <ws2ipdef.h>
 #include <ws2tcpip.h>    // InetPtonA, for --peer
 #include <windows.h>
+#include <bcrypt.h>     // AES-GCM, for the data packets --mode multisocket sends
+
+#pragma comment(lib, "bcrypt.lib")
 // CTL_CODE and friends. Included explicitly rather than relying on windows.h, which
 // leaves it out under WIN32_LEAN_AND_MEAN.
 #include <winioctl.h>
@@ -1406,6 +1409,399 @@ static int run_pendingconnect(HANDLE h, ULONG addr, USHORT port)
     return 0;
 }
 
+// A multi-socket server on loopback: socket 0 on 127.0.0.1:port and socket 1 on
+// [::1]:port+1, v6 only. Unlike the modes above this one asserts: each check prints ok
+// or FAIL, and any FAIL fails the mode. Data packets are real ones, sealed with the key
+// the run installs, so the float decision runs on authenticated traffic.
+#define MS_PEER_ID 1
+
+static int g_msFailed;
+
+static void ms_check(bool ok, const char* what)
+{
+    printf("  %s %s\n", ok ? "ok  " : "FAIL", what);
+    fflush(stdout);
+    if (!ok)
+        g_msFailed++;
+}
+
+static int ms_len(const SOCKADDR_INET* a)
+{
+    return a->si_family == AF_INET ? sizeof(a->Ipv4) : sizeof(a->Ipv6);
+}
+
+static USHORT ms_port(const SOCKADDR_INET* a)
+{
+    return ntohs(a->si_family == AF_INET ? a->Ipv4.sin_port : a->Ipv6.sin6_port);
+}
+
+static bool ms_same(const SOCKADDR_INET* a, const SOCKADDR_INET* b)
+{
+    if (a->si_family != b->si_family || ms_port(a) != ms_port(b))
+        return false;
+    if (a->si_family == AF_INET)
+        return a->Ipv4.sin_addr.s_addr == b->Ipv4.sin_addr.s_addr;
+    return !memcmp(&a->Ipv6.sin6_addr, &b->Ipv6.sin6_addr, sizeof(IN6_ADDR));
+}
+
+static SOCKADDR_INET ms_loopback(int af, USHORT port)
+{
+    SOCKADDR_INET a;
+    memset(&a, 0, sizeof(a));
+    if (af == AF_INET) {
+        a.Ipv4.sin_family = AF_INET;
+        a.Ipv4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        a.Ipv4.sin_port = htons(port);
+    } else {
+        a.Ipv6.sin6_family = AF_INET6;
+        a.Ipv6.sin6_addr.s6_addr[15] = 1;
+        a.Ipv6.sin6_port = htons(port);
+    }
+    return a;
+}
+
+// a client socket on loopback, and the address the driver will see it at
+static SOCKET ms_client(int af, SOCKADDR_INET* self)
+{
+    SOCKET s = socket(af, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET)
+        return s;
+    SOCKADDR_INET a = ms_loopback(af, 0);
+    int len = sizeof(*self);
+    if (bind(s, (SOCKADDR*)&a, ms_len(&a)) || getsockname(s, (SOCKADDR*)self, &len)) {
+        closesocket(s);
+        return INVALID_SOCKET;
+    }
+    return s;
+}
+
+static int ms_recv(SOCKET s, char* buf, int cap, int timeoutMs, SOCKADDR_INET* from)
+{
+    fd_set fds;
+    FD_ZERO(&fds);
+    FD_SET(s, &fds);
+    timeval tv = { timeoutMs / 1000, (timeoutMs % 1000) * 1000 };
+    if (select(0, &fds, NULL, NULL, &tv) != 1)
+        return -1;
+    int len = sizeof(*from);
+    return recvfrom(s, buf, cap, 0, (SOCKADDR*)from, &len);
+}
+
+static void ms_drain(SOCKET s)
+{
+    char buf[2048];
+    SOCKADDR_INET from;
+    while (ms_recv(s, buf, sizeof(buf), 0, &from) >= 0)
+        ;
+}
+
+// a keepalive for our peer, sent from the given server port
+static bool ms_wait_keepalive(SOCKET s, USHORT fromPort, int timeoutMs)
+{
+    ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    while (GetTickCount64() < deadline) {
+        char buf[2048];
+        SOCKADDR_INET from;
+        int n = ms_recv(s, buf, sizeof(buf), 250, &from);
+        if (n < 8 + 16)
+            continue;
+        ULONG word = ntohl(*(ULONG*)buf);
+        if ((word >> 24) >> OVPN_OPCODE_SHIFT == OVPN_OP_DATA_V2 &&
+            (word & OVPN_PEER_ID_MASK) == MS_PEER_ID && ms_port(&from) == fromPort)
+            return true;
+    }
+    return false;
+}
+
+// the next notification, or false if none comes within one call's deadline
+static bool ms_notify(HANDLE h, OVPN_NOTIFY_EVENT* ev)
+{
+    memset(ev, 0, sizeof(*ev));
+    return call(h, OVPN_IOCTL_NOTIFY_EVENT, NULL, 0, ev, sizeof(*ev)) == 0;
+}
+
+static int ms_ctrl_read(HANDLE h, OVPN_MP_CONTROL_HDR_V3* hdr, UCHAR* payload, int cap)
+{
+    UCHAR buf[2048];
+    DWORD got = 0;
+    if (rw_dev(h, buf, sizeof(buf), false, &got) || got < sizeof(*hdr))
+        return -1;
+    memcpy(hdr, buf, sizeof(*hdr));
+    int n = (int)(got - sizeof(*hdr));
+    memcpy(payload, buf + sizeof(*hdr), n < cap ? n : cap);
+    return n;
+}
+
+static DWORD ms_ctrl_write(HANDLE h, const SOCKADDR_INET* to, USHORT socketId, USHORT reserved,
+                           const UCHAR* payload, int n)
+{
+    UCHAR buf[2048];
+    OVPN_MP_CONTROL_HDR_V3 hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.Remote = *to;
+    hdr.SocketId = socketId;
+    hdr.Reserved = reserved;
+    memcpy(buf, &hdr, sizeof(hdr));
+    memcpy(buf + sizeof(hdr), payload, n);
+    return rw_dev(h, buf, (DWORD)(sizeof(hdr) + n), true, NULL);
+}
+
+// A keepalive for MS_PEER_ID sealed with the decrypt key the run installs. The layout is
+// the driver's: [op/peer-id:4][packet id:4][tag:16][ciphertext], nonce = packet id + the
+// key's nonce tail, the first 8 bytes authenticated. A keepalive is never injected into
+// the tunnel, so delivering one needs no adapter.
+static int ms_data_packet(BCRYPT_KEY_HANDLE key, ULONG pid, UCHAR* out)
+{
+    UCHAR ping[] = { 0x2a, 0x18, 0x7b, 0xf3, 0x64, 0x1e, 0xb4, 0xcb,
+                     0x07, 0xed, 0x2d, 0x0a, 0x98, 0x1f, 0xc7, 0x48 };
+    ULONG hdr = htonl(((ULONG)(OVPN_OP_DATA_V2 << OVPN_OPCODE_SHIFT) << 24) | MS_PEER_ID);
+    ULONG pidBe = htonl(pid);
+    memcpy(out, &hdr, 4);
+    memcpy(out + 4, &pidBe, 4);
+
+    UCHAR nonce[12];
+    memcpy(nonce, &pidBe, 4);
+    memset(nonce + 4, 0x22, 8);
+
+    BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO info;
+    BCRYPT_INIT_AUTH_MODE_INFO(info);
+    info.pbNonce = nonce;
+    info.cbNonce = sizeof(nonce);
+    info.pbAuthData = out;
+    info.cbAuthData = 8;
+    info.pbTag = out + 8;
+    info.cbTag = 16;
+    ULONG done = 0;
+    if (BCryptEncrypt(key, ping, sizeof(ping), &info, NULL, 0, out + 24, sizeof(ping), &done, 0) < 0)
+        return -1;
+    return 24 + (int)done;
+}
+
+static int run_multisocket(HANDLE h, USHORT port)
+{
+    g_msFailed = 0;
+    printf("== multisocket: socket 0 on 127.0.0.1:%u, socket 1 on [::1]:%u\n", port, port + 1);
+
+    OVPN_SET_MODE sm;
+    sm.Mode = OVPN_MODE_MP;
+    if (call(h, OVPN_IOCTL_SET_MODE, &sm, sizeof(sm), NULL, 0)) {
+        fprintf(stderr, "SET_MODE(MP) refused\n");
+        return 1;
+    }
+
+    BCRYPT_ALG_HANDLE alg = NULL;
+    BCRYPT_KEY_HANDLE key = NULL;
+    UCHAR keyBytes[32];
+    memset(keyBytes, 0x11, sizeof(keyBytes));
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_AES_ALGORITHM, NULL, 0) < 0 ||
+        BCryptSetProperty(alg, BCRYPT_CHAINING_MODE, (PUCHAR)BCRYPT_CHAIN_MODE_GCM,
+                          sizeof(BCRYPT_CHAIN_MODE_GCM), 0) < 0 ||
+        BCryptGenerateSymmetricKey(alg, &key, NULL, 0, keyBytes, sizeof(keyBytes), 0) < 0) {
+        fprintf(stderr, "cannot set up AES-GCM\n");
+        return 1;
+    }
+
+    // --- sockets
+    SOCKADDR_INET srv4 = ms_loopback(AF_INET, port), srv6 = ms_loopback(AF_INET6, (USHORT)(port + 1));
+    OVPN_MP_START_VPN_V3 sv, out;
+    memset(&sv, 0, sizeof(sv));
+    memcpy(&sv.ListenAddress, &srv4.Ipv4, sizeof(srv4.Ipv4));
+    sv.Proto = OVPN_PROTO_UDP;
+    out.SocketId = -1;
+    DWORD err = call(h, OVPN_IOCTL_MP_START_VPN_V3, &sv, sizeof(sv), &out, sizeof(out));
+    ms_check(!err && out.SocketId == 0, "first MP_START_VPN_V3 (127.0.0.1) gets socket id 0");
+    if (err)
+        return 1;
+
+    memset(&sv, 0, sizeof(sv));
+    memcpy(&sv.ListenAddress, &srv6.Ipv6, sizeof(srv6.Ipv6));
+    sv.IPv6Only = 1;
+    sv.Proto = OVPN_PROTO_UDP;
+    out.SocketId = -1;
+    err = call(h, OVPN_IOCTL_MP_START_VPN_V3, &sv, sizeof(sv), &out, sizeof(out));
+    ms_check(!err && out.SocketId == 1, "second MP_START_VPN_V3 ([::1], v6 only) gets socket id 1");
+    if (err)
+        return 1;
+
+    OVPN_MP_START_VPN v1, v1Out;
+    memset(&v1, 0, sizeof(v1));
+    fill_sockaddr((SOCKADDR_IN*)&v1.ListenAddress, INADDR_LOOPBACK, (USHORT)(port + 2));
+    ms_check(call(h, OVPN_IOCTL_MP_START_VPN, &v1, sizeof(v1), &v1Out, sizeof(v1Out)) != 0,
+             "MP_START_VPN is refused once MP_START_VPN_V3 started the session");
+
+    memset(&sv, 0, sizeof(sv));
+    fill_sockaddr((SOCKADDR_IN*)&sv.ListenAddress, INADDR_LOOPBACK, 0);
+    sv.Proto = OVPN_PROTO_TCP;
+    ms_check(call(h, OVPN_IOCTL_MP_START_VPN_V3, &sv, sizeof(sv), &out, sizeof(out)) != 0,
+             "MP_START_VPN_V3 with TCP is refused");
+
+    SOCKADDR_INET a4, a6, a6b;
+    SOCKET c4 = ms_client(AF_INET, &a4), c6 = ms_client(AF_INET6, &a6), c6b = ms_client(AF_INET6, &a6b);
+    if (c4 == INVALID_SOCKET || c6 == INVALID_SOCKET || c6b == INVALID_SOCKET) {
+        fprintf(stderr, "cannot open the client sockets\n");
+        return 1;
+    }
+
+    // --- control channel
+    UCHAR ctrl[64], payload[2048];
+    char buf[2048];
+    OVPN_MP_CONTROL_HDR_V3 hdr;
+    SOCKADDR_INET from;
+    memset(ctrl, 0xC5, sizeof(ctrl));
+    ctrl[0] = 7 << OVPN_OPCODE_SHIFT;   // P_CONTROL_HARD_RESET_CLIENT_V2
+
+    sendto(c4, (char*)ctrl, sizeof(ctrl), 0, (SOCKADDR*)&srv4, ms_len(&srv4));
+    int n = ms_ctrl_read(h, &hdr, payload, sizeof(payload));
+    ms_check(n == sizeof(ctrl) && hdr.SocketId == 0 && hdr.Reserved == 0 && ms_same(&hdr.Remote, &a4) &&
+             !memcmp(payload, ctrl, sizeof(ctrl)),
+             "control packet sent to socket 0 is read with socket id 0 and its sender");
+
+    ctrl[1] = 1;
+    sendto(c6, (char*)ctrl, sizeof(ctrl), 0, (SOCKADDR*)&srv6, ms_len(&srv6));
+    n = ms_ctrl_read(h, &hdr, payload, sizeof(payload));
+    ms_check(n == sizeof(ctrl) && hdr.SocketId == 1 && hdr.Reserved == 0 && ms_same(&hdr.Remote, &a6) &&
+             !memcmp(payload, ctrl, sizeof(ctrl)),
+             "control packet sent to socket 1 is read with socket id 1 and its sender");
+
+    ctrl[1] = 2;
+    err = ms_ctrl_write(h, &a4, 0, 0, ctrl, sizeof(ctrl));
+    n = ms_recv(c4, buf, sizeof(buf), 2000, &from);
+    ms_check(!err && n == sizeof(ctrl) && ms_port(&from) == port && !memcmp(buf, ctrl, sizeof(ctrl)),
+             "control write naming socket 0 is sent from socket 0");
+
+    ctrl[1] = 3;
+    err = ms_ctrl_write(h, &a6, 1, 0, ctrl, sizeof(ctrl));
+    n = ms_recv(c6, buf, sizeof(buf), 2000, &from);
+    ms_check(!err && n == sizeof(ctrl) && ms_port(&from) == port + 1 && !memcmp(buf, ctrl, sizeof(ctrl)),
+             "control write naming socket 1 is sent from socket 1");
+
+    ms_check(ms_ctrl_write(h, &a4, 5, 0, ctrl, sizeof(ctrl)) != 0,
+             "control write naming a socket id with no socket is refused");
+    ms_check(ms_ctrl_write(h, &a4, 0, 1, ctrl, sizeof(ctrl)) != 0,
+             "control write with Reserved set is refused");
+
+    // --- a peer on socket 1
+    OVPN_MP_NEW_PEER_V3 np;
+    memset(&np, 0, sizeof(np));
+    np.V1.Local.Addr6.sin6_family = AF_INET6;
+    np.V1.Remote.Addr6 = a6.Ipv6;
+    np.V1.VpnAddr4.S_un.S_addr = htonl(0x0A580002);
+    np.V1.PeerId = MS_PEER_ID;
+    np.SocketId = 5;
+    ms_check(call(h, OVPN_IOCTL_MP_NEW_PEER_V3, &np, sizeof(np), NULL, 0) != 0,
+             "MP_NEW_PEER_V3 naming a socket id with no socket is refused");
+    np.SocketId = 1;
+    err = call(h, OVPN_IOCTL_MP_NEW_PEER_V3, &np, sizeof(np), NULL, 0);
+    ms_check(!err, "MP_NEW_PEER_V3 binds peer 1 to socket 1");
+    if (err)
+        return 1;
+
+    OVPN_CRYPTO_DATA_V2 cd;
+    memset(&cd, 0, sizeof(cd));
+    cd.V1.PeerId = MS_PEER_ID;
+    cd.V1.KeySlot = OVPN_KEY_SLOT_PRIMARY;
+    cd.V1.CipherAlg = OVPN_CIPHER_ALG_AES_GCM;
+    memcpy(cd.V1.Decrypt.Key, keyBytes, sizeof(keyBytes));
+    cd.V1.Decrypt.KeyLen = 32;
+    memset(cd.V1.Decrypt.NonceTail, 0x22, 8);
+    memset(cd.V1.Encrypt.Key, 0x33, 32);
+    cd.V1.Encrypt.KeyLen = 32;
+    memset(cd.V1.Encrypt.NonceTail, 0x44, 8);
+    OVPN_MP_SET_PEER sp = { MS_PEER_ID, 1, 4, -1 };     // ping every 1s, expire after 4s
+    if (call(h, OVPN_IOCTL_NEW_KEY_V2, &cd, sizeof(cd), NULL, 0) ||
+        call(h, OVPN_IOCTL_MP_SET_PEER, &sp, sizeof(sp), NULL, 0)) {
+        fprintf(stderr, "NEW_KEY_V2 or MP_SET_PEER refused\n");
+        return 1;
+    }
+
+    ms_check(ms_wait_keepalive(c6, (USHORT)(port + 1), 3000), "keepalives reach peer 1 from socket 1");
+
+    // --- float within socket 1: from another port
+    UCHAR pkt[64];
+    ULONG pid = 1;
+    n = ms_data_packet(key, pid++, pkt);
+    sendto(c6b, (char*)pkt, n, 0, (SOCKADDR*)&srv6, ms_len(&srv6));
+    bool floated = false;
+    OVPN_NOTIFY_EVENT ev;
+    for (int i = 0; i < 3 && !floated; i++) {
+        if (ms_notify(h, &ev) && ev.Cmd == OVPN_CMD_FLOAT_PEER && ev.PeerId == MS_PEER_ID)
+            floated = ms_same((SOCKADDR_INET*)&ev.FloatAddress, &a6b);
+    }
+    ms_check(floated, "data from a new port on socket 1 floats peer 1 there");
+    ms_drain(c6b);
+    ms_check(ms_wait_keepalive(c6b, (USHORT)(port + 1), 3000), "keepalives follow it, still from socket 1");
+
+    // --- data on the other socket: delivered, no float. Delivery is what keeps the peer
+    // alive past its 4s timeout, since nothing else is sent to it meanwhile.
+    for (int i = 0; i < 12; i++) {
+        n = ms_data_packet(key, pid++, pkt);
+        sendto(c4, (char*)pkt, n, 0, (SOCKADDR*)&srv4, ms_len(&srv4));
+        Sleep(500);
+    }
+    bool movedOrExpired = false;
+    while (ms_notify(h, &ev)) {
+        if (ev.PeerId == MS_PEER_ID && (ev.Cmd == OVPN_CMD_FLOAT_PEER || ev.Cmd == OVPN_CMD_DEL_PEER)) {
+            printf("    notify cmd %d reason %d\n", (int)ev.Cmd, (int)ev.DelPeerReason);
+            movedOrExpired = true;
+        }
+    }
+    ms_check(!movedOrExpired, "6s of data for peer 1 on socket 0: no float, and the peer does not expire");
+    ms_check(ms_recv(c4, buf, sizeof(buf), 0, &from) < 0, "nothing is sent back to the socket 0 sender");
+    ms_drain(c6b);
+    ms_check(ms_wait_keepalive(c6b, (USHORT)(port + 1), 3000), "keepalives still go to the floated address from socket 1");
+
+    // and without that data it does expire, so the data above was what kept it alive
+    bool expired = false;
+    for (int i = 0; i < 4 && !expired; i++) {
+        if (ms_notify(h, &ev) && ev.Cmd == OVPN_CMD_DEL_PEER && ev.PeerId == MS_PEER_ID)
+            expired = ev.DelPeerReason == OVPN_DEL_PEER_REASON_EXPIRED;
+    }
+    ms_check(expired, "with that data stopped, peer 1 expires");
+
+    // --- leave a peer on each socket for the stop to tear down
+    np.V1.PeerId = 2;
+    np.SocketId = 0;
+    memset(&np.V1.Local, 0, sizeof(np.V1.Local));
+    memset(&np.V1.Remote, 0, sizeof(np.V1.Remote));
+    np.V1.Local.Addr4.sin_family = AF_INET;
+    np.V1.Remote.Addr4 = a4.Ipv4;
+    np.V1.VpnAddr4.S_un.S_addr = htonl(0x0A580003);
+    DWORD err2 = call(h, OVPN_IOCTL_MP_NEW_PEER_V3, &np, sizeof(np), NULL, 0);
+    np.V1.PeerId = 3;
+    np.SocketId = 1;
+    memset(&np.V1.Local, 0, sizeof(np.V1.Local));
+    memset(&np.V1.Remote, 0, sizeof(np.V1.Remote));
+    np.V1.Local.Addr6.sin6_family = AF_INET6;
+    np.V1.Remote.Addr6 = a6.Ipv6;
+    np.V1.VpnAddr4.S_un.S_addr = htonl(0x0A580004);
+    DWORD err3 = call(h, OVPN_IOCTL_MP_NEW_PEER_V3, &np, sizeof(np), NULL, 0);
+    ms_check(!err2 && !err3, "peers 2 and 3 added on sockets 0 and 1");
+
+    // --- the socket limit
+    bool added = true;
+    for (int id = 2; id < OVPN_MP_MAX_SOCKETS; id++) {
+        memset(&sv, 0, sizeof(sv));
+        fill_sockaddr((SOCKADDR_IN*)&sv.ListenAddress, INADDR_LOOPBACK, 0);
+        sv.Proto = OVPN_PROTO_UDP;
+        out.SocketId = -1;
+        if (call(h, OVPN_IOCTL_MP_START_VPN_V3, &sv, sizeof(sv), &out, sizeof(out)) || out.SocketId != id)
+            added = false;
+    }
+    ms_check(added, "sockets 2 to 7 are added, with ids in order");
+    ms_check(call(h, OVPN_IOCTL_MP_START_VPN_V3, &sv, sizeof(sv), &out, sizeof(out)) != 0,
+             "a 9th socket is refused");
+
+    closesocket(c4);
+    closesocket(c6);
+    closesocket(c6b);
+    BCryptDestroyKey(key);
+    BCryptCloseAlgorithmProvider(alg, 0);
+
+    // closing the handle stops the session with peers on both sockets
+    printf("== %d check(s) failed\n", g_msFailed);
+    return g_msFailed ? 1 : 0;
+}
+
 int main(int argc, char** argv)
 {
     const char* mode = "mutate";
@@ -1437,7 +1833,7 @@ int main(int argc, char** argv)
                 peerAddr = ntohl(parsed.S_un.S_addr);
         }
         else {
-            fprintf(stderr, "usage: %s [--mode mutate|mutate-p2p|unknown|churn|selfsend|ctrlself|p2pselfsend|listen|floatprobe|pendingconnect] [--seed N] [--seconds N] [--port N] [--no-packets|--no-churn]\n", argv[0]);
+            fprintf(stderr, "usage: %s [--mode mutate|mutate-p2p|unknown|churn|selfsend|ctrlself|p2pselfsend|listen|floatprobe|pendingconnect|multisocket] [--seed N] [--seconds N] [--port N] [--no-packets|--no-churn]\n", argv[0]);
             return 2;
         }
     }
@@ -1474,6 +1870,8 @@ int main(int argc, char** argv)
         rc = run_pendingconnect(h, peerAddr, peerPort);
     else if (!strcmp(mode, "floatprobe"))
         rc = run_floatprobe(h, seconds, (USHORT)port, peerAddr, peerPort);
+    else if (!strcmp(mode, "multisocket"))
+        rc = run_multisocket(h, (USHORT)port);
     else {
         fprintf(stderr, "unknown mode: %s\n", mode);
         rc = 2;

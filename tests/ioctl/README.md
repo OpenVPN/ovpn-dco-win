@@ -17,6 +17,7 @@ seconds; a churn run lasts as long as you give it.
 | `--mode mutate` | every ioctl, in multipeer mode, with mutated buffers |
 | `--mode mutate-p2p` | the same in point-to-point mode, which should refuse the multipeer half |
 | `--mode unknown` | control codes the driver does not implement |
+| `--mode multisocket` | a two-socket server on loopback, and asserts: control framing per socket, a peer bound to socket 1, float within that socket and none across |
 | `--mode churn` | nine threads on the one handle, with datagrams arriving throughout |
 | `--mode selfsend` | one deadlock, deliberately — see below, and not for CI |
 
