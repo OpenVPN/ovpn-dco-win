@@ -19,8 +19,13 @@ on:
       seconds:
         description: seconds of churn
         default: '120'
+  # the 3.x line lives on its own branch and is not merged into multipeer, so
+  # its pushes run the rigs too
+  push:
+    branches: [multisocket, 'release/3']
+    paths-ignore: ['**/*.md', 'LICENSE*', '.github/ISSUE_TEMPLATE/**']
   pull_request:
-    branches: [multipeer]
+    branches: [multipeer, multisocket, 'release/3']
     # These take tens of minutes on real machines. Documentation cannot change what
     # they measure, so do not spend a runner and two reboots proving it.
     paths-ignore: ['**/*.md', 'LICENSE*', '.github/ISSUE_TEMPLATE/**']
@@ -44,6 +49,7 @@ jobs:
     # asserts far more of it. Nothing here needs a release build's speed.
     if: >-
       github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'push' ||
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: windows-2022
     steps:

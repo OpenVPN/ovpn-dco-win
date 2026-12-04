@@ -39,8 +39,13 @@ on:
       driver_release:
         description: measure this published release (e.g. 2.8.7) instead of the build
         default: ''
+  # the 3.x line lives on its own branch and is not merged into multipeer, so
+  # its pushes run the rigs too
+  push:
+    branches: [multisocket, 'release/3']
+    paths-ignore: ['**/*.md', 'LICENSE*', '.github/ISSUE_TEMPLATE/**']
   pull_request:
-    branches: [multipeer]
+    branches: [multipeer, multisocket, 'release/3']
     # These take tens of minutes on real machines. Documentation cannot change what
     # they measure, so do not spend a runner and two reboots proving it.
     paths-ignore: ['**/*.md', 'LICENSE*', '.github/ISSUE_TEMPLATE/**']
@@ -65,6 +70,7 @@ jobs:
     # number a factor low, which reads as a regression.
     if: >-
       github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'push' ||
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: windows-2022
     steps:
