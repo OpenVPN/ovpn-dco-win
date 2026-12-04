@@ -772,7 +772,7 @@ OvpnEvtTxQueueAdvance(NETPACKETQUEUE netPacketQueue)
 
     // A relaxed read is enough, it only decides whether to bother; the packets go out on
     // whichever socket their peer holds.
-    if (ReadPointerNoFence((PVOID volatile*)&device->Socket) == NULL) {
+    if (!OvpnSocketAny(device)) {
         // Nowhere to send them, so drop them and hand the ring back. Leaving them on it
         // waits for EvtTxQueueCancel, which runs when a queue is deleted and not when a
         // session ends, so the framework would poll a ring that never drains.

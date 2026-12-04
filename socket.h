@@ -28,6 +28,9 @@
 
 struct OVPN_DEVICE;
 
+// how many sockets a device can have at once
+#define OVPN_SOCKET_SLOTS 8
+
 struct OvpnSocketTcpState
 {
 	// filled with 2-bytes length which prepends OpenVPN TCP packet
@@ -103,17 +106,25 @@ OvpnSocketRelease(_In_opt_ OvpnSocket* sock);
 VOID
 OvpnSocketReleaseNoBlock(_In_opt_ OvpnSocket* sock);
 
-// The device's current socket with a reference on it, or NULL when it has none. For
-// the paths that have no peer to take it from.
+// The socket in the device's slot 0 with a reference on it, or NULL when it has none.
+// For the paths that have no peer to take it from.
 _Must_inspect_result_
 OvpnSocket*
 OvpnSocketGet(_In_ OVPN_DEVICE* device);
 
-// Makes this the device's current socket, letting go of the one it had. NULL for a
-// session that is going away.
+// Makes this the socket in slot 0, letting go of the one it had.
 _IRQL_requires_max_(DISPATCH_LEVEL)
 VOID
 OvpnSocketPublish(_In_ OVPN_DEVICE* device, _In_opt_ OvpnSocket* sock);
+
+// Empties every slot, for a session that is going away.
+_IRQL_requires_max_(DISPATCH_LEVEL)
+VOID
+OvpnSocketRetireAll(_In_ OVPN_DEVICE* device);
+
+// Whether the device has a socket at all. A relaxed read, for deciding whether to bother.
+BOOLEAN
+OvpnSocketAny(_In_ OVPN_DEVICE* device);
 
 _Must_inspect_result_
 NTSTATUS

@@ -436,10 +436,10 @@ OvpnStopVPN(_In_ POVPN_DEVICE device)
     OvpnCleanupPeerTable(device, &device->PeersByVpn4);
     OvpnCleanupPeerTable(device, &device->Peers);
 
-    // The peers are gone, so letting go of the slot's reference is usually the last
-    // one and the socket closes here. Anything still sending keeps it alive until it is
+    // The peers are gone, so letting go of the slots' references is usually the last
+    // one and the sockets close here. Anything still sending keeps one alive until it is
     // done, and closes it then.
-    OvpnSocketPublish(device, NULL);
+    OvpnSocketRetireAll(device);
 
     KIRQL kirql = ExAcquireSpinLockExclusive(&device->SpinLock);
     device->Mode = OVPN_MODE_P2P;
@@ -515,7 +515,7 @@ OvpnMPStartVPN(POVPN_DEVICE device, WDFREQUEST request, ULONG_PTR* bytesReturned
     LOG_ENTER();
 
     KIRQL kirql = ExAcquireSpinLockExclusive(&device->SpinLock);
-    if (device->Socket != NULL) {
+    if (device->SocketSlots[0] != NULL) {
         ExReleaseSpinLockExclusive(&device->SpinLock, kirql);
 
         status = STATUS_ALREADY_INITIALIZED;

@@ -1075,7 +1075,7 @@ OvpnSocketGet(OVPN_DEVICE* device)
 {
     KIRQL kirql = ExAcquireSpinLockShared(&device->SpinLock);
 
-    OvpnSocket* sock = device->Socket;
+    OvpnSocket* sock = device->SocketSlots[0];
     if (sock != NULL) {
         OvpnSocketReference(sock);
     }
@@ -1095,8 +1095,8 @@ OvpnSocketPublish(OVPN_DEVICE* device, OvpnSocket* sock)
     }
 
     KIRQL kirql = ExAcquireSpinLockExclusive(&device->SpinLock);
-    OvpnSocket* previous = device->Socket;
-    device->Socket = sock;
+    OvpnSocket* previous = device->SocketSlots[0];
+    device->SocketSlots[0] = sock;
 
     // Set here for tidiness, not for ordering: the receive callbacks do not take this
     // lock, so a reader that already passed the check carries on regardless. What
@@ -1110,6 +1110,42 @@ OvpnSocketPublish(OVPN_DEVICE* device, OvpnSocket* sock)
 
     // whoever is still sending over it keeps it alive until they are done
     OvpnSocketRelease(previous);
+}
+
+_Use_decl_annotations_
+VOID
+OvpnSocketRetireAll(OVPN_DEVICE* device)
+{
+    OvpnSocket* previous[OVPN_SOCKET_SLOTS];
+
+    // retired for tidiness, as in OvpnSocketPublish
+    KIRQL kirql = ExAcquireSpinLockExclusive(&device->SpinLock);
+    for (ULONG i = 0; i < OVPN_SOCKET_SLOTS; i++) {
+        previous[i] = device->SocketSlots[i];
+        device->SocketSlots[i] = NULL;
+        if (previous[i] != NULL) {
+            WriteNoFence(&previous[i]->Retired, 1);
+        }
+    }
+    ExReleaseSpinLockExclusive(&device->SpinLock, kirql);
+
+    // whoever is still sending over them keeps them alive until they are done
+    for (ULONG i = 0; i < OVPN_SOCKET_SLOTS; i++) {
+        OvpnSocketRelease(previous[i]);
+    }
+}
+
+_Use_decl_annotations_
+BOOLEAN
+OvpnSocketAny(OVPN_DEVICE* device)
+{
+    for (ULONG i = 0; i < OVPN_SOCKET_SLOTS; i++) {
+        if (ReadPointerNoFence((PVOID volatile*)&device->SocketSlots[i]) != NULL) {
+            return TRUE;
+        }
+    }
+
+    return FALSE;
 }
 
 _Use_decl_annotations_

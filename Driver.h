@@ -110,11 +110,12 @@ struct OVPN_DEVICE {
     BCRYPT_ALG_HANDLE ChachaAlgHandle;
     BCRYPT_ALG_HANDLE HkdfAlgHandle;
 
-    // The session's socket, or NULL between sessions. A peer holds a reference on the
-    // one it sends over, so the transmit path reaches it through the peer and never
-    // through here; this slot is for the paths that have no peer to ask.
+    // The session's sockets by id, NULL between sessions. A peer holds a reference on
+    // the one it sends over, so the transmit path reaches it through the peer and never
+    // through here; these slots are for the paths that have no peer to ask. A client
+    // and a single-socket server use slot 0 only.
     _Guarded_by_(SpinLock)
-    OvpnSocket* Socket;
+    OvpnSocket* SocketSlots[OVPN_SOCKET_SLOTS];
 
     // Every socket is created under this and releases it once it is closed and gone.
     // A socket now outlives the session that opened it, and WSK can call back into
