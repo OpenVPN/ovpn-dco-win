@@ -1999,6 +1999,14 @@ static int run_multisocket(HANDLE h, USHORT port)
     ms_check(!floated6 && linkRx >= 0 && ms_link_rx(h, 6) > linkRx,
              "its data, arriving from ::ffff:127.0.0.1, reaches it without floating it");
 
+    // peers are found by remote address alone, so peer 2's, on another socket, is taken
+    np.V1.PeerId = 7;
+    np.RxId = np.TxId = 7;
+    np.SocketId = 2;
+    np.V1.VpnAddr4.S_un.S_addr = htonl(0x0A580008);
+    ms_check(call(h, OVPN_IOCTL_MP_NEW_PEER_V3, &np, sizeof(np), NULL, 0) == ERROR_OBJECT_ALREADY_EXISTS,
+             "a peer with peer 2's remote address is refused as already existing");
+
     ms_check(call(h, OVPN_IOCTL_MP_START_VPN_V3, &sv, sizeof(sv), &out, sizeof(out)) != 0,
              "one socket more than OVPN_MP_MAX_SOCKETS is refused");
 

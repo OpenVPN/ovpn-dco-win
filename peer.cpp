@@ -290,11 +290,16 @@ OvpnAddPeerToTable(POVPN_DEVICE device, RTL_GENERIC_TABLE* table, OvpnPeerContex
 
     auto irql = ExAcquireSpinLockExclusive(&device->SpinLock);
 
-    RtlInsertElementGenericTable(table, (PVOID)&peer, sizeof(OvpnPeerContext*), &newElem);
+    PVOID elem = RtlInsertElementGenericTable(table, (PVOID)&peer, sizeof(OvpnPeerContext*), &newElem);
 
     if (newElem) {
         status = STATUS_SUCCESS;
         InterlockedIncrement(&peer->RefCounter);
+    }
+    else if (elem != NULL) {
+        // another peer has this key: the same address or VPN IP
+        LOG_ERROR("Peer key already in use", TraceLoggingValue(peer->PeerId, "peer-id"));
+        status = STATUS_OBJECTID_EXISTS;
     }
     else {
         LOG_ERROR("Unable to add new peer");
