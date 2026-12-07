@@ -45,6 +45,12 @@ struct OvpnPeerContext
 
     INT32 PeerId;
 
+    // the peer ids on the wire: received, found in PeersByRxId, and sent. A server's
+    // peers have both, PeerId unless OVPN_IOCTL_MP_NEW_PEER_V3 set them; -1 in P2P,
+    // where the key's peer id is sent and every packet is the one peer's.
+    INT32 RxId;
+    INT32 TxId;
+
     // keepalive interval in seconds
     LONG KeepaliveInterval;
 
@@ -100,6 +106,7 @@ OvpnPeerCtxRelease(_In_ OvpnPeerContext*);
 RTL_GENERIC_ALLOCATE_ROUTINE OvpnPeerAllocateRoutine;
 RTL_GENERIC_FREE_ROUTINE OvpnPeerFreeRoutine;
 RTL_GENERIC_COMPARE_ROUTINE OvpnPeerCompareByPeerIdRoutine;
+RTL_GENERIC_COMPARE_ROUTINE OvpnPeerCompareByRxIdRoutine;
 RTL_GENERIC_COMPARE_ROUTINE OvpnPeerCompareByVPN4Routine;
 RTL_GENERIC_COMPARE_ROUTINE OvpnPeerCompareByVPN6Routine;
 RTL_GENERIC_COMPARE_ROUTINE OvpnPeerCompareByTransportRoutine;
@@ -118,6 +125,11 @@ OvpnGetFirstPeer(_In_ POVPN_DEVICE device);
 _Must_inspect_result_
 OvpnPeerContext*
 OvpnFindPeer(_In_ POVPN_DEVICE device, INT32 PeerId, BOOLEAN dpc);
+
+// the peer a received data packet is for, by the peer id it carries
+_Must_inspect_result_
+OvpnPeerContext*
+OvpnFindPeerByRxId(_In_ POVPN_DEVICE device, INT32 rxId, BOOLEAN dpc);
 
 _Must_inspect_result_
 OvpnPeerContext*

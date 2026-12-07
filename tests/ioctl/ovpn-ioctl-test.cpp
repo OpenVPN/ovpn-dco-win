@@ -438,6 +438,7 @@ static void mutate_new_peer_v3(HANDLE h, Counters& c)
         memset(&np, 0, sizeof(np));
         fill_sockaddr((SOCKADDR_IN*)&np.V1.Local, 0, 0);
         fill_sockaddr((SOCKADDR_IN*)&np.V1.Remote, 0x7F000001, (USHORT)(40000 + peerId));
+        np.RxId = np.TxId = peerId;
         np.V1.PeerId = peerId++;
         np.SocketId = id;
         DWORD err = call(h, OVPN_IOCTL_MP_NEW_PEER_V3, &np, sizeof(np), NULL, 0);
@@ -452,6 +453,7 @@ static void mutate_new_peer_v3(HANDLE h, Counters& c)
         memset(&np, 0, sizeof(np));
         np.V1.Local.Addr4.sin_family = family;
         np.V1.Remote.Addr4.sin_family = family;
+        np.RxId = np.TxId = peerId;
         np.V1.PeerId = peerId++;
         tally(c, call(h, OVPN_IOCTL_MP_NEW_PEER_V3, &np, sizeof(np), NULL, 0));
     }
@@ -1495,8 +1497,8 @@ static void ms_drain(SOCKET s)
         ;
 }
 
-// a keepalive for our peer, sent from the given server port
-static bool ms_wait_keepalive(SOCKET s, USHORT fromPort, int timeoutMs)
+// a keepalive carrying this peer id, sent from the given server port
+static bool ms_wait_keepalive(SOCKET s, USHORT fromPort, int timeoutMs, ULONG wireId = MS_PEER_ID)
 {
     ULONGLONG deadline = GetTickCount64() + timeoutMs;
     while (GetTickCount64() < deadline) {
@@ -1507,7 +1509,7 @@ static bool ms_wait_keepalive(SOCKET s, USHORT fromPort, int timeoutMs)
             continue;
         ULONG word = ntohl(*(ULONG*)buf);
         if ((word >> 24) >> OVPN_OPCODE_SHIFT == OVPN_OP_DATA_V2 &&
-            (word & OVPN_PEER_ID_MASK) == MS_PEER_ID && ms_port(&from) == fromPort)
+            (word & OVPN_PEER_ID_MASK) == wireId && ms_port(&from) == fromPort)
             return true;
     }
     return false;
@@ -1546,15 +1548,15 @@ static DWORD ms_ctrl_write(HANDLE h, const SOCKADDR_INET* to, USHORT socketId, U
     return rw_dev(h, buf, (DWORD)(sizeof(hdr) + n), true, NULL);
 }
 
-// A keepalive for MS_PEER_ID sealed with the decrypt key the run installs. The layout is
+// A keepalive carrying this peer id, sealed with the decrypt key the run installs. The layout is
 // the driver's: [op/peer-id:4][packet id:4][tag:16][ciphertext], nonce = packet id + the
 // key's nonce tail, the first 8 bytes authenticated. A keepalive is never injected into
 // the tunnel, so delivering one needs no adapter.
-static int ms_data_packet(BCRYPT_KEY_HANDLE key, ULONG pid, UCHAR* out)
+static int ms_data_packet(BCRYPT_KEY_HANDLE key, ULONG pid, UCHAR* out, ULONG wireId = MS_PEER_ID)
 {
     UCHAR ping[] = { 0x2a, 0x18, 0x7b, 0xf3, 0x64, 0x1e, 0xb4, 0xcb,
                      0x07, 0xed, 0x2d, 0x0a, 0x98, 0x1f, 0xc7, 0x48 };
-    ULONG hdr = htonl(((ULONG)(OVPN_OP_DATA_V2 << OVPN_OPCODE_SHIFT) << 24) | MS_PEER_ID);
+    ULONG hdr = htonl(((ULONG)(OVPN_OP_DATA_V2 << OVPN_OPCODE_SHIFT) << 24) | wireId);
     ULONG pidBe = htonl(pid);
     memcpy(out, &hdr, 4);
     memcpy(out + 4, &pidBe, 4);
@@ -1687,6 +1689,7 @@ static int run_multisocket(HANDLE h, USHORT port)
     np.V1.Remote.Addr6 = a6.Ipv6;
     np.V1.VpnAddr4.S_un.S_addr = htonl(0x0A580002);
     np.V1.PeerId = MS_PEER_ID;
+    np.RxId = np.TxId = MS_PEER_ID;
     np.SocketId = 5;
     ms_check(call(h, OVPN_IOCTL_MP_NEW_PEER_V3, &np, sizeof(np), NULL, 0) != 0,
              "MP_NEW_PEER_V3 naming a socket id with no socket is refused");
@@ -1758,8 +1761,70 @@ static int run_multisocket(HANDLE h, USHORT port)
     }
     ms_check(expired, "with that data stopped, peer 1 expires");
 
+    // --- peer ids on the wire apart from the handle: peer 4 receives 0x10 and sends 0x20
+    np.V1.PeerId = 4;
+    np.SocketId = 0;
+    memset(&np.V1.Local, 0, sizeof(np.V1.Local));
+    memset(&np.V1.Remote, 0, sizeof(np.V1.Remote));
+    np.V1.Local.Addr4.sin_family = AF_INET;
+    np.V1.Remote.Addr4 = a4.Ipv4;
+    np.V1.VpnAddr4.S_un.S_addr = htonl(0x0A580005);
+    np.RxId = 0x1000000;
+    np.TxId = 0x20;
+    ms_check(call(h, OVPN_IOCTL_MP_NEW_PEER_V3, &np, sizeof(np), NULL, 0) != 0,
+             "MP_NEW_PEER_V3 with an RxId over 24 bits is refused");
+    np.RxId = 0x10;
+    np.TxId = -1;
+    ms_check(call(h, OVPN_IOCTL_MP_NEW_PEER_V3, &np, sizeof(np), NULL, 0) != 0,
+             "MP_NEW_PEER_V3 with a negative TxId is refused");
+    np.TxId = 0x20;
+    err = call(h, OVPN_IOCTL_MP_NEW_PEER_V3, &np, sizeof(np), NULL, 0);
+    ms_check(!err, "MP_NEW_PEER_V3 adds peer 4 with RxId 0x10 and TxId 0x20");
+
+    np.V1.PeerId = 5;
+    np.V1.Remote.Addr4.sin_port = htons(1);
+    np.V1.VpnAddr4.S_un.S_addr = htonl(0x0A580006);
+    ms_check(call(h, OVPN_IOCTL_MP_NEW_PEER_V3, &np, sizeof(np), NULL, 0) != 0,
+             "another peer with RxId 0x10 is refused");
+
+    cd.V1.PeerId = 4;
+    OVPN_MP_SET_PEER sp4 = { 4, 1, 10, -1 };
+    if (err || call(h, OVPN_IOCTL_NEW_KEY_V2, &cd, sizeof(cd), NULL, 0) ||
+        call(h, OVPN_IOCTL_MP_SET_PEER, &sp4, sizeof(sp4), NULL, 0)) {
+        fprintf(stderr, "peer 4 setup refused\n");
+        return 1;
+    }
+    ms_drain(c4);
+    ms_check(ms_wait_keepalive(c4, port, 3000, 0x20), "peer 4's keepalives carry its TxId 0x20");
+
+    // a float shows which peer a packet reached: from a new port, by handle then by RxId
+    SOCKADDR_INET a4b;
+    SOCKET c4b = ms_client(AF_INET, &a4b);
+    pid = 1;
+    n = ms_data_packet(key, pid++, pkt, 4);
+    sendto(c4b, (char*)pkt, n, 0, (SOCKADDR*)&srv4, ms_len(&srv4));
+    bool wrongFloat = false;
+    while (ms_notify(h, &ev))
+        wrongFloat |= ev.Cmd == OVPN_CMD_FLOAT_PEER;
+    ms_check(!wrongFloat, "data carrying peer 4's handle reaches no peer");
+    n = ms_data_packet(key, pid++, pkt, 0x10);
+    sendto(c4b, (char*)pkt, n, 0, (SOCKADDR*)&srv4, ms_len(&srv4));
+    floated = false;
+    for (int i = 0; i < 3 && !floated; i++) {
+        if (ms_notify(h, &ev) && ev.Cmd == OVPN_CMD_FLOAT_PEER && ev.PeerId == 4)
+            floated = ms_same((SOCKADDR_INET*)&ev.FloatAddress, &a4b);
+    }
+    ms_check(floated, "data carrying RxId 0x10 reaches peer 4, notified by its handle");
+    closesocket(c4b);
+
+    OVPN_MP_DEL_PEER dp = { 4 };
+    err = call(h, OVPN_IOCTL_MP_DEL_PEER, &dp, sizeof(dp), NULL, 0);
+    ms_check(!err && call(h, OVPN_IOCTL_MP_NEW_PEER_V3, &np, sizeof(np), NULL, 0) == 0,
+             "once peer 4 is deleted, RxId 0x10 can be used again");
+
     // --- leave a peer on each socket for the stop to tear down
     np.V1.PeerId = 2;
+    np.RxId = np.TxId = 2;
     np.SocketId = 0;
     memset(&np.V1.Local, 0, sizeof(np.V1.Local));
     memset(&np.V1.Remote, 0, sizeof(np.V1.Remote));
@@ -1768,6 +1833,7 @@ static int run_multisocket(HANDLE h, USHORT port)
     np.V1.VpnAddr4.S_un.S_addr = htonl(0x0A580003);
     DWORD err2 = call(h, OVPN_IOCTL_MP_NEW_PEER_V3, &np, sizeof(np), NULL, 0);
     np.V1.PeerId = 3;
+    np.RxId = np.TxId = 3;
     np.SocketId = 1;
     memset(&np.V1.Local, 0, sizeof(np.V1.Local));
     memset(&np.V1.Remote, 0, sizeof(np.V1.Remote));

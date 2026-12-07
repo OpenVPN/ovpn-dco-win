@@ -240,7 +240,7 @@ VOID OvpnSocketDataPacketReceived(_In_ OvpnSocket* sock, UINT32 peerId, _In_read
 
     InterlockedExchangeAddNoFence64(&device->Stats.TransportBytesReceived, len);
 
-    OvpnPeerContext* peer = OvpnFindPeer(device, peerId, dpc);
+    OvpnPeerContext* peer = OvpnFindPeerByRxId(device, peerId, dpc);
     if (peer == nullptr) {
         LOG_WARN("Peer not found", TraceLoggingValue(peerId, "peerId"));
         InterlockedIncrementNoFence(&device->Stats.LostInDataPackets);

@@ -472,6 +472,7 @@ OvpnStopVPN(_In_ POVPN_DEVICE device)
     OvpnCleanupPeerTable(device, &device->PeersByTransport);
     OvpnCleanupPeerTable(device, &device->PeersByVpn6);
     OvpnCleanupPeerTable(device, &device->PeersByVpn4);
+    OvpnCleanupPeerTable(device, &device->PeersByRxId);
     OvpnCleanupPeerTable(device, &device->Peers);
 
     // The peers are gone, so letting go of the slots' references is usually the last
@@ -1143,6 +1144,7 @@ OvpnEvtDeviceAdd(WDFDRIVER wdfDriver, PWDFDEVICE_INIT deviceInit) {
 
     // Initialize peers tables
     RtlInitializeGenericTable(&device->Peers, OvpnPeerCompareByPeerIdRoutine, OvpnPeerAllocateRoutine, OvpnPeerFreeRoutine, NULL);
+    RtlInitializeGenericTable(&device->PeersByRxId, OvpnPeerCompareByRxIdRoutine, OvpnPeerAllocateRoutine, OvpnPeerFreeRoutine, NULL);
     RtlInitializeGenericTable(&device->PeersByVpn4, OvpnPeerCompareByVPN4Routine, OvpnPeerAllocateRoutine, OvpnPeerFreeRoutine, NULL);
     RtlInitializeGenericTable(&device->PeersByVpn6, OvpnPeerCompareByVPN6Routine, OvpnPeerAllocateRoutine, OvpnPeerFreeRoutine, NULL);
     RtlInitializeGenericTable(&device->PeersByTransport, OvpnPeerCompareByTransportRoutine, OvpnPeerAllocateRoutine, OvpnPeerFreeRoutine, NULL);

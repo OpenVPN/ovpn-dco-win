@@ -590,7 +590,7 @@ OvpnCryptoNewKey(OvpnPeerContext* peer, POVPN_CRYPTO_DATA_V2 cryptoDataV2, BCRYP
     }
 
     tx.KeyId = cryptoData->KeyId;
-    tx.PeerId = cryptoData->PeerId;
+    tx.PeerId = (peer->TxId >= 0) ? peer->TxId : cryptoData->PeerId;
     rx.KeyId = cryptoData->KeyId;
 
     static LONG generation;

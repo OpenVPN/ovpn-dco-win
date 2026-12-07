@@ -51,6 +51,8 @@ OvpnPeerCtxAlloc(WDFDEVICE device)
     peer->TxLock = 0;
     InitializeListHead(&peer->ListEntry);
     peer->RxProcessor = MAXULONG;
+    peer->RxId = -1;
+    peer->TxId = -1;
     InterlockedIncrement(&peer->RefCounter);
 
     // Pre-create the work item OvpnPeerCtxFree() uses to defer teardown to
@@ -182,6 +184,22 @@ OvpnPeerCompareByPeerIdRoutine(RTL_GENERIC_TABLE* table, PVOID first, PVOID seco
     if (peer1->PeerId == peer2->PeerId)
         return GenericEqual;
     else if (peer1->PeerId < peer2->PeerId)
+        return GenericLessThan;
+    else
+        return GenericGreaterThan;
+}
+
+RTL_GENERIC_COMPARE_RESULTS
+OvpnPeerCompareByRxIdRoutine(RTL_GENERIC_TABLE* table, PVOID first, PVOID second)
+{
+    UNREFERENCED_PARAMETER(table);
+
+    OvpnPeerContext* peer1 = *(OvpnPeerContext**)first;
+    OvpnPeerContext* peer2 = *(OvpnPeerContext**)second;
+
+    if (peer1->RxId == peer2->RxId)
+        return GenericEqual;
+    else if (peer1->RxId < peer2->RxId)
         return GenericLessThan;
     else
         return GenericGreaterThan;
@@ -356,6 +374,34 @@ OvpnFindPeer(POVPN_DEVICE device, INT32 PeerId, BOOLEAN dpc)
 
     peer = ptr ? (OvpnPeerContext*)*ptr : nullptr;
 
+    if (peer) {
+        InterlockedIncrement(&peer->RefCounter);
+    }
+
+    OvpnReleaseSpinLock(dpc, kirql, &device->SpinLock, FALSE);
+
+    return peer;
+}
+
+_Use_decl_annotations_
+OvpnPeerContext*
+OvpnFindPeerByRxId(POVPN_DEVICE device, INT32 rxId, BOOLEAN dpc)
+{
+    // a client has the one peer, whatever id the packet carries
+    if (device->Mode == OVPN_MODE_P2P) {
+        return OvpnFindPeer(device, rxId, dpc);
+    }
+
+    OvpnPeerContext* peer = nullptr;
+
+    KIRQL kirql = OvpnAcquireSpinLock(dpc, &device->SpinLock, FALSE);
+
+    OvpnPeerContext p{};
+    p.RxId = rxId;
+    auto* pp = &p;
+    auto** ptr = (OvpnPeerContext**)RtlLookupElementGenericTable(&device->PeersByRxId, &pp);
+
+    peer = ptr ? *ptr : nullptr;
     if (peer) {
         InterlockedIncrement(&peer->RefCounter);
     }
@@ -598,12 +644,12 @@ done:
     return status;
 }
 
-// Adds a server's peer that sends over the socket with this id.
+// Adds a server's peer that sends over the socket with this id, with these peer ids on the wire.
 _Must_inspect_result_
 _IRQL_requires_(PASSIVE_LEVEL)
 static
 NTSTATUS
-OvpnMPPeerAdd(_In_ POVPN_DEVICE device, _In_ const OVPN_MP_NEW_PEER* peer, ULONG socketId)
+OvpnMPPeerAdd(_In_ POVPN_DEVICE device, _In_ const OVPN_MP_NEW_PEER* peer, ULONG socketId, INT32 rxId, INT32 txId)
 {
     LOG_ENTER();
 
@@ -616,6 +662,14 @@ OvpnMPPeerAdd(_In_ POVPN_DEVICE device, _In_ const OVPN_MP_NEW_PEER* peer, ULONG
     // check if we already have a peer with the same peer-id
     peerCtx = OvpnFindPeer(device, peer->PeerId, FALSE);
     if (peerCtx != nullptr) {
+        status = STATUS_OBJECTID_EXISTS;
+        goto done;
+    }
+
+    // a received packet must name one peer
+    peerCtx = OvpnFindPeerByRxId(device, rxId, FALSE);
+    if (peerCtx != nullptr) {
+        LOG_ERROR("Rx id in use", TraceLoggingValue(rxId, "rx-id"), TraceLoggingValue(peerCtx->PeerId, "peer-id"));
         status = STATUS_OBJECTID_EXISTS;
         goto done;
     }
@@ -662,6 +716,8 @@ OvpnMPPeerAdd(_In_ POVPN_DEVICE device, _In_ const OVPN_MP_NEW_PEER* peer, ULONG
     peerCtx->VpnAddrs.IPv6 = peer->VpnAddr6;
 
     peerCtx->PeerId = peer->PeerId;
+    peerCtx->RxId = rxId;
+    peerCtx->TxId = txId;
 
     // create peer-specific timer
     GOTO_IF_NOT_NT_SUCCESS(done, status, OvpnTimerCreate(device->WdfDevice, peerCtx, &peerCtx->Timer));
@@ -669,6 +725,7 @@ OvpnMPPeerAdd(_In_ POVPN_DEVICE device, _In_ const OVPN_MP_NEW_PEER* peer, ULONG
     // a peer indexed by peer-id but missing from a secondary table is still
     // reachable and unsafe to delete, so insert into all tables or none
     GOTO_IF_NOT_NT_SUCCESS(done, status, OvpnAddPeerToTable(device, &device->Peers, peerCtx));
+    GOTO_IF_NOT_NT_SUCCESS(rollback, status, OvpnAddPeerToTable(device, &device->PeersByRxId, peerCtx));
 
     if (peer->VpnAddr4.S_un.S_addr != INADDR_ANY) {
         GOTO_IF_NOT_NT_SUCCESS(rollback, status, OvpnAddPeerToTable(device, &device->PeersByVpn4, peerCtx));
@@ -700,6 +757,7 @@ rollback:
     OvpnDeletePeerFromTable(device, &device->PeersByTransport, peerCtx, "transport");
     OvpnDeletePeerFromTable(device, &device->PeersByVpn6, peerCtx, "vpn6");
     OvpnDeletePeerFromTable(device, &device->PeersByVpn4, peerCtx, "vpn4");
+    OvpnDeletePeerFromTable(device, &device->PeersByRxId, peerCtx, "rx-id");
     OvpnDeletePeerFromTable(device, &device->Peers, peerCtx, "peers");
 
 done:
@@ -723,7 +781,7 @@ OvpnMPPeerNew(POVPN_DEVICE device, WDFREQUEST request)
     }
 
     // the first socket, which is the only one a single-socket server has
-    return OvpnMPPeerAdd(device, peer, 0);
+    return OvpnMPPeerAdd(device, peer, 0, peer->PeerId, peer->PeerId);
 }
 
 _Use_decl_annotations_
@@ -741,7 +799,13 @@ OvpnMPPeerNewV3(POVPN_DEVICE device, WDFREQUEST request)
         return STATUS_INVALID_PARAMETER;
     }
 
-    return OvpnMPPeerAdd(device, &peer->V1, (ULONG)peer->SocketId);
+    // what fits in the 24 bits a data packet has for it
+    if ((peer->RxId < 0) || (peer->RxId > OVPN_PEER_ID_MASK) || (peer->TxId < 0) || (peer->TxId > OVPN_PEER_ID_MASK)) {
+        LOG_ERROR("Peer id out of range", TraceLoggingValue(peer->RxId, "rx-id"), TraceLoggingValue(peer->TxId, "tx-id"));
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    return OvpnMPPeerAdd(device, &peer->V1, (ULONG)peer->SocketId, peer->RxId, peer->TxId);
 }
 
 VOID OvpnPeerSetDoWork(OvpnPeerContext *peer, LONG keepaliveInterval, LONG keepaliveTimeout, LONG mss)
@@ -1132,6 +1196,7 @@ OvpnPeerDelete(POVPN_DEVICE device, INT32 peerId, OVPN_DEL_PEER_REASON reason, B
     // get peer from main table
     OvpnPeerContext* peer = OvpnFindPeer(device, peerId, FALSE);
     if (peer != nullptr) {
+        OvpnDeletePeerFromTable(device, &device->PeersByRxId, peer, "rx-id");
         OvpnDeletePeerFromTable(device, &device->PeersByTransport, peer, "transport");
         OvpnDeletePeerFromTable(device, &device->PeersByVpn4, peer, "vpn4");
         OvpnDeletePeerFromTable(device, &device->PeersByVpn6, peer, "vpn6");
