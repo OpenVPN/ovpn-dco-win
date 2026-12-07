@@ -262,6 +262,9 @@ OvpnEvtIoWrite(WDFQUEUE queue, WDFREQUEST request, size_t length)
     // contains peer's remote address
     SOCKADDR_STORAGE sa_st;
 
+    // an IPv4 remote as a dual-stack socket takes it
+    SOCKADDR_IN6 mapped;
+
     if (multiSocket) {
         if (bufLen <= sizeof(OVPN_MP_CONTROL_HDR_V3)) {
             status = STATUS_INVALID_MESSAGE;
@@ -334,6 +337,10 @@ OvpnEvtIoWrite(WDFQUEUE queue, WDFREQUEST request, size_t length)
 
             sa = (PSOCKADDR)&sa_st;
         }
+    }
+
+    if (sa != NULL) {
+        sa = OvpnSocketSendAddr(socket, sa, &mapped);
     }
 
     // fetch tx buffer

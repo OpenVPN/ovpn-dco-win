@@ -1086,6 +1086,24 @@ OvpnSocketReleaseNoBlock(OvpnSocket* sock)
 }
 
 _Use_decl_annotations_
+PSOCKADDR
+OvpnSocketSendAddr(const OvpnSocket* sock, PSOCKADDR sa, SOCKADDR_IN6* mapped)
+{
+    RtlZeroMemory(mapped, sizeof(*mapped));
+    if (!sock->DualStack || (sa->sa_family != AF_INET)) {
+        return sa;
+    }
+
+    const SOCKADDR_IN* v4 = (const SOCKADDR_IN*)sa;
+    mapped->sin6_family = AF_INET6;
+    mapped->sin6_port = v4->sin_port;
+    mapped->sin6_addr.u.Byte[10] = 0xff;
+    mapped->sin6_addr.u.Byte[11] = 0xff;
+    RtlCopyMemory(&mapped->sin6_addr.u.Byte[12], &v4->sin_addr, sizeof(IN_ADDR));
+    return (PSOCKADDR)mapped;
+}
+
+_Use_decl_annotations_
 OvpnSocket*
 OvpnSocketGetById(OVPN_DEVICE* device, ULONG id)
 {
@@ -1252,6 +1270,7 @@ OvpnSocketCreate(OVPN_DEVICE* device, UCHAR id, ADDRESS_FAMILY addrFamily, BOOLE
     newSock->Id = id;
     newSock->MultiSocket = OvpnSocketIsMultiSocket(device);
     newSock->Tcp = tcp;
+    newSock->DualStack = (addrFamily == AF_INET6) && !tcp && !ipv6only;
     newSock->Refs = 1;
 
     // Created up front, because the path that needs it is the one that cannot fail. It

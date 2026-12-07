@@ -703,13 +703,15 @@ OvpnMPPeerAdd(_In_ POVPN_DEVICE device, _In_ const OVPN_MP_NEW_PEER* peer, ULONG
         goto done;
     }
 
-    // assign remote transport address
-    auto ipv4 = peer->Remote.Addr4.sin_family == AF_INET;
+    // assign remote transport address, in the form the socket sends to and receives from
+    SOCKADDR_IN6 mapped;
+    PSOCKADDR remote = OvpnSocketSendAddr(peerCtx->Socket, (PSOCKADDR)&peer->Remote, &mapped);
+    auto ipv4 = remote->sa_family == AF_INET;
     if (ipv4) {
-        peerCtx->TransportAddrs.Remote.IPv4 = peer->Remote.Addr4;
+        peerCtx->TransportAddrs.Remote.IPv4 = *(SOCKADDR_IN*)remote;
     }
     else {
-        peerCtx->TransportAddrs.Remote.IPv6 = peer->Remote.Addr6;
+        peerCtx->TransportAddrs.Remote.IPv6 = *(SOCKADDR_IN6*)remote;
     }
 
     peerCtx->VpnAddrs.IPv4 = peer->VpnAddr4;
@@ -745,7 +747,7 @@ OvpnMPPeerAdd(_In_ POVPN_DEVICE device, _In_ const OVPN_MP_NEW_PEER* peer, ULONG
     }
     else {
         LOG_INFO("Peer added", TraceLoggingValue(peer->PeerId, "peer-id"),
-            TraceLoggingIPv6Address(&peer->Remote.Addr6.sin6_addr, "IPv6"),
+            TraceLoggingIPv6Address(&peerCtx->TransportAddrs.Remote.IPv6.sin6_addr, "IPv6"),
             TraceLoggingIPv4Address(peer->VpnAddr4.S_un.S_addr, "VPN IPv4"),
             TraceLoggingIPv6Address(&peer->VpnAddr6, "VPN IPv6"));
     }

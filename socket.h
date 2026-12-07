@@ -62,6 +62,9 @@ struct OvpnSocket
 	// OVPN_MP_CONTROL_HDR_V3; set before WSK can call back
 	BOOLEAN MultiSocket;
 
+	// an IPv6 UDP socket that takes IPv4 too, which WSK wants addressed as ::ffff:a.b.c.d
+	BOOLEAN DualStack;
+
 	OvpnSocketTcpState TcpState;
 
 	// What keeps this socket open: the device's slot while it is the current one, and
@@ -107,6 +110,12 @@ OvpnSocketReference(_In_ OvpnSocket* sock);
 // it has to. Callers may be at DISPATCH_LEVEL.
 VOID
 OvpnSocketRelease(_In_opt_ OvpnSocket* sock);
+
+// The address to send to over this socket: an IPv4 one as ::ffff:a.b.c.d in *mapped if
+// the socket is dual-stack, as it reports one when receiving, otherwise sa itself.
+_Ret_notnull_
+PSOCKADDR
+OvpnSocketSendAddr(_In_ const OvpnSocket* sock, _In_ PSOCKADDR sa, _Out_ SOCKADDR_IN6* mapped);
 
 // The same, for callers that must not be kept waiting even at PASSIVE_LEVEL: the close
 // always goes to the work item. For the datapath, which owes NetAdapterCx a prompt

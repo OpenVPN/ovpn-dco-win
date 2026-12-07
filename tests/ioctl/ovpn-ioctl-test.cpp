@@ -1613,15 +1613,25 @@ static int ms_internet_packet(BCRYPT_KEY_HANDLE key, ULONG pid, UCHAR* out, ULON
     return ms_seal(key, pid, out, wireId, ip, len);
 }
 
+static bool ms_peer_stats(HANDLE h, int peerId, OVPN_PEER_STATS* out)
+{
+    OVPN_GET_PEER_STATS in = { peerId };
+    memset(out, 0, sizeof(*out));
+    return call(h, OVPN_IOCTL_GET_PEER_STATS, &in, sizeof(in), out, sizeof(*out)) == 0;
+}
+
 // what has passed the source check for this peer
 static LONG64 ms_vpn_rx(HANDLE h, int peerId)
 {
-    OVPN_GET_PEER_STATS in = { peerId };
-    OVPN_PEER_STATS out;
-    memset(&out, 0, sizeof(out));
-    if (call(h, OVPN_IOCTL_GET_PEER_STATS, &in, sizeof(in), &out, sizeof(out)))
-        return -1;
-    return out.VpnRxBytes;
+    OVPN_PEER_STATS s;
+    return ms_peer_stats(h, peerId, &s) ? s.VpnRxBytes : -1;
+}
+
+// what has reached this peer from the link
+static LONG64 ms_link_rx(HANDLE h, int peerId)
+{
+    OVPN_PEER_STATS s;
+    return ms_peer_stats(h, peerId, &s) ? s.LinkRxBytes : -1;
 }
 
 static int run_multisocket(HANDLE h, USHORT port)
@@ -1914,16 +1924,22 @@ static int run_multisocket(HANDLE h, USHORT port)
     // --- the socket limit
     bool added = true;
     SOCKADDR_IN bound2 = {};
+    SOCKADDR_IN6 bound3 = {};
     for (int id = 2; id < OVPN_MP_MAX_SOCKETS; id++) {
         memset(&sv, 0, sizeof(sv));
-        fill_sockaddr((SOCKADDR_IN*)&sv.ListenAddress, INADDR_LOOPBACK, 0);
         sv.Proto = OVPN_PROTO_UDP;
+        if (id == 3)
+            sv.ListenAddress.Addr6.sin6_family = AF_INET6;   // [::]:0, dual-stack
+        else
+            fill_sockaddr((SOCKADDR_IN*)&sv.ListenAddress, INADDR_LOOPBACK, 0);
         memset(&out, 0, sizeof(out));
         out.SocketId = -1;
         if (call(h, OVPN_IOCTL_MP_START_VPN_V3, &sv, sizeof(sv), &out, sizeof(out)) || out.SocketId != id)
             added = false;
         if (id == 2)
             bound2 = out.ListenAddress.Addr4;
+        if (id == 3)
+            bound3 = out.ListenAddress.Addr6;
     }
     ms_check(added, "sockets 2 to OVPN_MP_MAX_SOCKETS-1 are added, with ids in order");
 
@@ -1935,6 +1951,54 @@ static int run_multisocket(HANDLE h, USHORT port)
     n = ms_ctrl_read(h, &hdr, payload, sizeof(payload));
     ms_check(n == sizeof(ctrl) && hdr.SocketId == 2 && ms_same(&hdr.Remote, &a4),
              "a control packet sent to that port is read with socket id 2");
+
+    // --- socket 3 is [::] and takes IPv4, which the caller may address as plain AF_INET
+    SOCKADDR_INET srv3 = ms_loopback(AF_INET, ntohs(bound3.sin6_port));
+    SOCKADDR_INET a4m;
+    memset(&a4m, 0, sizeof(a4m));
+    a4m.Ipv6.sin6_family = AF_INET6;
+    a4m.Ipv6.sin6_port = a4.Ipv4.sin_port;
+    a4m.Ipv6.sin6_addr.s6_addr[10] = a4m.Ipv6.sin6_addr.s6_addr[11] = 0xff;
+    memcpy(&a4m.Ipv6.sin6_addr.s6_addr[12], &a4.Ipv4.sin_addr, 4);
+    ctrl[1] = 5;
+    sendto(c4, (char*)ctrl, sizeof(ctrl), 0, (SOCKADDR*)&srv3, ms_len(&srv3));
+    n = ms_ctrl_read(h, &hdr, payload, sizeof(payload));
+    ms_check(n == sizeof(ctrl) && hdr.SocketId == 3 && ms_same(&hdr.Remote, &a4m),
+             "an IPv4 control packet on dual-stack socket 3 is read from ::ffff:127.0.0.1");
+    ms_drain(c4);
+    ctrl[1] = 6;
+    err = ms_ctrl_write(h, &a4, 3, 0, ctrl, sizeof(ctrl));
+    n = ms_recv(c4, buf, sizeof(buf), 2000, &from);
+    ms_check(!err && n == sizeof(ctrl) && ms_port(&from) == ntohs(bound3.sin6_port) && buf[1] == 6,
+             "a control write to plain AF_INET 127.0.0.1 is sent from socket 3");
+
+    np.V1.PeerId = 6;
+    np.RxId = np.TxId = 6;
+    np.SocketId = 3;
+    memset(&np.V1.Local, 0, sizeof(np.V1.Local));
+    memset(&np.V1.Remote, 0, sizeof(np.V1.Remote));
+    np.V1.Local.Addr4.sin_family = AF_INET;
+    np.V1.Remote.Addr4 = a4.Ipv4;
+    np.V1.VpnAddr4.S_un.S_addr = htonl(0x0A580007);
+    cd.V1.PeerId = 6;
+    OVPN_MP_SET_PEER sp6 = { 6, 1, 10, -1 };
+    err = call(h, OVPN_IOCTL_MP_NEW_PEER_V3, &np, sizeof(np), NULL, 0);
+    if (!err)
+        err = call(h, OVPN_IOCTL_NEW_KEY_V2, &cd, sizeof(cd), NULL, 0);
+    if (!err)
+        err = call(h, OVPN_IOCTL_MP_SET_PEER, &sp6, sizeof(sp6), NULL, 0);
+    ms_check(!err && ms_wait_keepalive(c4, ntohs(bound3.sin6_port), 3000, 6),
+             "peer 6 on socket 3 with plain AF_INET remote 127.0.0.1 gets keepalives");
+    LONG64 linkRx = ms_link_rx(h, 6);
+    pid = 1;
+    n = ms_data_packet(key, pid++, pkt, 6);
+    sendto(c4, (char*)pkt, n, 0, (SOCKADDR*)&srv3, ms_len(&srv3));
+    bool floated6 = false;
+    while (ms_notify(h, &ev))
+        floated6 |= ev.Cmd == OVPN_CMD_FLOAT_PEER && ev.PeerId == 6;
+    ms_check(!floated6 && linkRx >= 0 && ms_link_rx(h, 6) > linkRx,
+             "its data, arriving from ::ffff:127.0.0.1, reaches it without floating it");
+
     ms_check(call(h, OVPN_IOCTL_MP_START_VPN_V3, &sv, sizeof(sv), &out, sizeof(out)) != 0,
              "one socket more than OVPN_MP_MAX_SOCKETS is refused");
 
