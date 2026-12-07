@@ -1548,14 +1548,11 @@ static DWORD ms_ctrl_write(HANDLE h, const SOCKADDR_INET* to, USHORT socketId, U
     return rw_dev(h, buf, (DWORD)(sizeof(hdr) + n), true, NULL);
 }
 
-// A keepalive carrying this peer id, sealed with the decrypt key the run installs. The layout is
-// the driver's: [op/peer-id:4][packet id:4][tag:16][ciphertext], nonce = packet id + the
-// key's nonce tail, the first 8 bytes authenticated. A keepalive is never injected into
-// the tunnel, so delivering one needs no adapter.
-static int ms_data_packet(BCRYPT_KEY_HANDLE key, ULONG pid, UCHAR* out, ULONG wireId = MS_PEER_ID)
+// A data packet carrying this peer id, sealed with the decrypt key the run installs. The
+// layout is the driver's: [op/peer-id:4][packet id:4][tag:16][ciphertext], nonce = packet
+// id + the key's nonce tail, the first 8 bytes authenticated.
+static int ms_seal(BCRYPT_KEY_HANDLE key, ULONG pid, UCHAR* out, ULONG wireId, UCHAR* plain, ULONG len)
 {
-    UCHAR ping[] = { 0x2a, 0x18, 0x7b, 0xf3, 0x64, 0x1e, 0xb4, 0xcb,
-                     0x07, 0xed, 0x2d, 0x0a, 0x98, 0x1f, 0xc7, 0x48 };
     ULONG hdr = htonl(((ULONG)(OVPN_OP_DATA_V2 << OVPN_OPCODE_SHIFT) << 24) | wireId);
     ULONG pidBe = htonl(pid);
     memcpy(out, &hdr, 4);
@@ -1574,9 +1571,57 @@ static int ms_data_packet(BCRYPT_KEY_HANDLE key, ULONG pid, UCHAR* out, ULONG wi
     info.pbTag = out + 8;
     info.cbTag = 16;
     ULONG done = 0;
-    if (BCryptEncrypt(key, ping, sizeof(ping), &info, NULL, 0, out + 24, sizeof(ping), &done, 0) < 0)
+    if (BCryptEncrypt(key, plain, len, &info, NULL, 0, out + 24, len, &done, 0) < 0)
         return -1;
     return 24 + (int)done;
+}
+
+// A keepalive is never injected into the tunnel, so delivering one needs no adapter.
+static int ms_data_packet(BCRYPT_KEY_HANDLE key, ULONG pid, UCHAR* out, ULONG wireId = MS_PEER_ID)
+{
+    UCHAR ping[] = { 0x2a, 0x18, 0x7b, 0xf3, 0x64, 0x1e, 0xb4, 0xcb,
+                     0x07, 0xed, 0x2d, 0x0a, 0x98, 0x1f, 0xc7, 0x48 };
+    return ms_seal(key, pid, out, wireId, ping, sizeof(ping));
+}
+
+// A UDP packet from an address on the internet to the peer's tunnel address, which the
+// source check lets in only if an iroute covers 8.8.8.8 or 2001:4860::8888.
+static int ms_internet_packet(BCRYPT_KEY_HANDLE key, ULONG pid, UCHAR* out, ULONG wireId, bool v6)
+{
+    UCHAR ip[48];
+    memset(ip, 0, sizeof(ip));
+    ULONG len;
+    if (!v6) {
+        len = 20 + 8;
+        ip[0] = 0x45;
+        ip[3] = (UCHAR)len;
+        ip[8] = 64;
+        ip[9] = IPPROTO_UDP;
+        ip[12] = 8; ip[13] = 8; ip[14] = 8; ip[15] = 8;
+        ip[16] = 10; ip[17] = 88; ip[18] = 0; ip[19] = 5;
+        ip[25] = 8;
+    } else {
+        len = 40 + 8;
+        ip[0] = 0x60;
+        ip[5] = 8;
+        ip[6] = IPPROTO_UDP;
+        ip[7] = 64;
+        ip[8] = 0x20; ip[9] = 0x01; ip[10] = 0x48; ip[11] = 0x60; ip[22] = 0x88; ip[23] = 0x88;
+        ip[24] = 0xfd; ip[39] = 5;
+        ip[45] = 8;
+    }
+    return ms_seal(key, pid, out, wireId, ip, len);
+}
+
+// what has passed the source check for this peer
+static LONG64 ms_vpn_rx(HANDLE h, int peerId)
+{
+    OVPN_GET_PEER_STATS in = { peerId };
+    OVPN_PEER_STATS out;
+    memset(&out, 0, sizeof(out));
+    if (call(h, OVPN_IOCTL_GET_PEER_STATS, &in, sizeof(in), &out, sizeof(out)))
+        return -1;
+    return out.VpnRxBytes;
 }
 
 static int run_multisocket(HANDLE h, USHORT port)
@@ -1815,6 +1860,29 @@ static int run_multisocket(HANDLE h, USHORT port)
             floated = ms_same((SOCKADDR_INET*)&ev.FloatAddress, &a4b);
     }
     ms_check(floated, "data carrying RxId 0x10 reaches peer 4, notified by its handle");
+
+    // --- a default route through peer 4: what lets traffic from the internet in
+    auto passes = [&](bool v6) {
+        LONG64 before = ms_vpn_rx(h, 4);
+        int len = ms_internet_packet(key, pid++, pkt, 0x10, v6);
+        sendto(c4b, (char*)pkt, len, 0, (SOCKADDR*)&srv4, ms_len(&srv4));
+        Sleep(300);
+        LONG64 after = ms_vpn_rx(h, 4);
+        return before >= 0 && after > before;
+    };
+    OVPN_MP_IROUTE ir;
+    memset(&ir, 0, sizeof(ir));
+    ir.PeerId = 4;
+    ms_check(!passes(false), "without an iroute, a packet from 8.8.8.8 is dropped");
+    ms_check(!call(h, OVPN_IOCTL_MP_ADD_IROUTE, &ir, sizeof(ir), NULL, 0) && passes(false),
+             "with iroute 0.0.0.0/0, a packet from 8.8.8.8 is let in");
+    ir.IPv6 = 1;
+    ms_check(!passes(true), "without an IPv6 iroute, a packet from 2001:4860::8888 is dropped");
+    ms_check(!call(h, OVPN_IOCTL_MP_ADD_IROUTE, &ir, sizeof(ir), NULL, 0) && passes(true),
+             "with iroute ::/0, a packet from 2001:4860::8888 is let in");
+    ir.IPv6 = 0;
+    ms_check(!call(h, OVPN_IOCTL_MP_DEL_IROUTE, &ir, sizeof(ir), NULL, 0) && !passes(false),
+             "once iroute 0.0.0.0/0 is deleted, a packet from 8.8.8.8 is dropped again");
     closesocket(c4b);
 
     OVPN_MP_DEL_PEER dp = { 4 };
