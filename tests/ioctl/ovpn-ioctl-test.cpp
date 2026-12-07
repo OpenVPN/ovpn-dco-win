@@ -1913,15 +1913,28 @@ static int run_multisocket(HANDLE h, USHORT port)
 
     // --- the socket limit
     bool added = true;
+    SOCKADDR_IN bound2 = {};
     for (int id = 2; id < OVPN_MP_MAX_SOCKETS; id++) {
         memset(&sv, 0, sizeof(sv));
         fill_sockaddr((SOCKADDR_IN*)&sv.ListenAddress, INADDR_LOOPBACK, 0);
         sv.Proto = OVPN_PROTO_UDP;
+        memset(&out, 0, sizeof(out));
         out.SocketId = -1;
         if (call(h, OVPN_IOCTL_MP_START_VPN_V3, &sv, sizeof(sv), &out, sizeof(out)) || out.SocketId != id)
             added = false;
+        if (id == 2)
+            bound2 = out.ListenAddress.Addr4;
     }
     ms_check(added, "sockets 2 to OVPN_MP_MAX_SOCKETS-1 are added, with ids in order");
+
+    // socket 2 asked for port 0: the port it got is returned, and it is the socket's
+    ms_check(bound2.sin_family == AF_INET && bound2.sin_addr.s_addr == htonl(INADDR_LOOPBACK) && bound2.sin_port != 0,
+             "MP_START_VPN_V3 for port 0 returns the address bound, with its port");
+    ctrl[1] = 4;
+    sendto(c4, (char*)ctrl, sizeof(ctrl), 0, (SOCKADDR*)&bound2, sizeof(bound2));
+    n = ms_ctrl_read(h, &hdr, payload, sizeof(payload));
+    ms_check(n == sizeof(ctrl) && hdr.SocketId == 2 && ms_same(&hdr.Remote, &a4),
+             "a control packet sent to that port is read with socket id 2");
     ms_check(call(h, OVPN_IOCTL_MP_START_VPN_V3, &sv, sizeof(sv), &out, sizeof(out)) != 0,
              "one socket more than OVPN_MP_MAX_SOCKETS is refused");
 

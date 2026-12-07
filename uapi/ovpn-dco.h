@@ -179,7 +179,7 @@ typedef struct _OVPN_MP_START_VPN_V3 {
     union {
         SOCKADDR_IN Addr4;
         SOCKADDR_IN6 Addr6;
-    } ListenAddress;
+    } ListenAddress;    // in: the address to bind; out: the address bound, with the port picked for 0
     int IPv6Only;
     OVPN_PROTO Proto;   // OVPN_PROTO_UDP only, for now
     int SocketId;       // out: 0..OVPN_MP_MAX_SOCKETS-1
