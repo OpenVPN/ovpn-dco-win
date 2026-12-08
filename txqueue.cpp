@@ -149,6 +149,21 @@ OvpnCheckRecursiveRoutingIPv6(SOCKADDR_IN6* transportAddr, UCHAR* buffer, SIZE_T
     return FALSE;
 }
 
+// The peer's IPv4 transport address, which a dual-stack socket holds as ::ffff:a.b.c.d
+static
+SOCKADDR_IN
+OvpnTxRemote4(_In_ const OvpnPeerContext* peer)
+{
+    SOCKADDR_IN sa = peer->TransportAddrs.Remote.IPv4;
+    const SOCKADDR_IN6* sa6 = &peer->TransportAddrs.Remote.IPv6;
+    if ((sa6->sin6_family == AF_INET6) && IN6_IS_ADDR_V4MAPPED(&sa6->sin6_addr)) {
+        sa.sin_family = AF_INET;
+        sa.sin_port = sa6->sin6_port;
+        RtlCopyMemory(&sa.sin_addr, &sa6->sin6_addr.u.Byte[12], sizeof(IN_ADDR));
+    }
+    return sa;
+}
+
 // The peer a plaintext packet belongs to, with its MSS clamp applied. NULL means there is
 // nowhere to send it.
 static
@@ -165,9 +180,13 @@ OvpnTxFindPeer(_In_ POVPN_DEVICE device, _In_reads_bytes_(len) UCHAR* data, SIZE
             peer = device->IRoutesIPV4.Find(reinterpret_cast<UCHAR*>(&addr));
         }
 
-        if ((device->Mode == OVPN_MODE_P2P) && (peer != nullptr) && (OvpnCheckRecursiveRoutingIPv4(&peer->TransportAddrs.Remote.IPv4, data, len, peer->Socket->Tcp))) {
-            OvpnPeerCtxRelease(peer);
-            peer = nullptr;
+        // a peer's own transport traffic routed into its tunnel, by a lost host route or an iroute
+        if (peer != nullptr) {
+            SOCKADDR_IN remote4 = OvpnTxRemote4(peer);
+            if (OvpnCheckRecursiveRoutingIPv4(&remote4, data, len, peer->Socket->Tcp)) {
+                OvpnPeerCtxRelease(peer);
+                peer = nullptr;
+            }
         }
 
         if (peer != nullptr) {
@@ -181,7 +200,7 @@ OvpnTxFindPeer(_In_ POVPN_DEVICE device, _In_reads_bytes_(len) UCHAR* data, SIZE
             peer = device->IRoutesIPV6.Find(reinterpret_cast<UCHAR*>(&addr));
         }
 
-        if ((device->Mode == OVPN_MODE_P2P) && (peer != nullptr) && (OvpnCheckRecursiveRoutingIPv6(&peer->TransportAddrs.Remote.IPv6, data, len, peer->Socket->Tcp))) {
+        if ((peer != nullptr) && (OvpnCheckRecursiveRoutingIPv6(&peer->TransportAddrs.Remote.IPv6, data, len, peer->Socket->Tcp))) {
             OvpnPeerCtxRelease(peer);
             peer = nullptr;
         }
