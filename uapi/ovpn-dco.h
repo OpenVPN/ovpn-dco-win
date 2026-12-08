@@ -168,7 +168,7 @@ typedef struct _OVPN_MP_START_VPN {
 } OVPN_MP_START_VPN, * POVPN_MP_START_VPN;
 
 // A server can have up to this many sockets, each added with OVPN_IOCTL_MP_START_VPN_V3.
-#define OVPN_MP_MAX_SOCKETS 8
+#define OVPN_MP_MAX_SOCKETS 32
 
 typedef struct _OVPN_MP_START_VPN_V3 {
     union {

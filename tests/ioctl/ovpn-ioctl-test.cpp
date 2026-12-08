@@ -1787,9 +1787,9 @@ static int run_multisocket(HANDLE h, USHORT port)
         if (call(h, OVPN_IOCTL_MP_START_VPN_V3, &sv, sizeof(sv), &out, sizeof(out)) || out.SocketId != id)
             added = false;
     }
-    ms_check(added, "sockets 2 to 7 are added, with ids in order");
+    ms_check(added, "sockets 2 to OVPN_MP_MAX_SOCKETS-1 are added, with ids in order");
     ms_check(call(h, OVPN_IOCTL_MP_START_VPN_V3, &sv, sizeof(sv), &out, sizeof(out)) != 0,
-             "a 9th socket is refused");
+             "one socket more than OVPN_MP_MAX_SOCKETS is refused");
 
     closesocket(c4);
     closesocket(c6);
