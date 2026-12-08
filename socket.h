@@ -180,10 +180,15 @@ OvpnSocketRetireAll(_In_ OVPN_DEVICE* device);
 BOOLEAN
 OvpnSocketAny(_In_ OVPN_DEVICE* device);
 
+// A local address to send from, as a caller names one; a wildcard, or a family other than
+// AF_INET/AF_INET6, is none.
+VOID
+OvpnLocalAddrFromSockaddr(_In_ const SOCKADDR* sa, _Out_ OVPN_LOCAL_ADDR* local);
+
 _Must_inspect_result_
 NTSTATUS
 OvpnSocketSend(_In_ OvpnSocket* sock, _In_ OVPN_TX_BUFFER* buffer, _In_opt_ SOCKADDR* sa,
-    _In_opt_ const OVPN_LOCAL_ADDR* local = NULL);
+    _In_opt_ const OVPN_LOCAL_ADDR* local = NULL, INT32 peerId = -1);
 
 // TCP data: sends a chain of encrypted buffers, linked by WskBufList.Next, as one stream write
 VOID

@@ -739,6 +739,11 @@ OvpnMPPeerAdd(_In_ POVPN_DEVICE device, _In_ const OVPN_MP_NEW_PEER* peer, ULONG
     peerCtx->RxId = rxId;
     peerCtx->TxId = txId;
 
+    // until it is heard, send from the local address the caller named, if any
+    if (peerCtx->Socket->MultiSocket) {
+        OvpnLocalAddrFromSockaddr((const SOCKADDR*)&peer->Local, &peerCtx->Local);
+    }
+
     // create peer-specific timer
     GOTO_IF_NOT_NT_SUCCESS(done, status, OvpnTimerCreate(device->WdfDevice, peerCtx, &peerCtx->Timer));
 
@@ -1292,6 +1297,30 @@ OvpnPeerSetLocal(OvpnPeerContext* peer, const OVPN_LOCAL_ADDR* local)
     else
         LOG_INFO("Peer local address", TraceLoggingValue(peer->PeerId, "peer-id"),
             TraceLoggingIPv6Address(&local->IPv6, "local"), TraceLoggingValue(local->IfIndex, "if"));
+}
+
+_Use_decl_annotations_
+VOID
+OvpnPeerResetLocal(POVPN_DEVICE device, INT32 peerId, const OVPN_LOCAL_ADDR* failed)
+{
+    OvpnPeerContext* peer = OvpnFindPeer(device, peerId, KeGetCurrentIrql() == DISPATCH_LEVEL);
+    if (peer == NULL) {
+        return;
+    }
+
+    // only the address that failed: it may have moved on since
+    KIRQL irql = ExAcquireSpinLockExclusive(&peer->TxLock);
+    BOOLEAN reset = RtlEqualMemory(&peer->Local, failed, sizeof(*failed));
+    if (reset) {
+        RtlZeroMemory(&peer->Local, sizeof(peer->Local));
+    }
+    ExReleaseSpinLockExclusive(&peer->TxLock, irql);
+
+    if (reset) {
+        LOG_WARN("Cannot send from the peer's local address, letting the OS pick", TraceLoggingValue(peerId, "peer-id"));
+    }
+
+    OvpnPeerCtxRelease(peer);
 }
 
 NTSTATUS

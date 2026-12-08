@@ -1031,6 +1031,11 @@ OvpnSocketSendComplete(_In_ PDEVICE_OBJECT deviceObj, _In_ PIRP irp, _In_ PVOID 
     if (irp->IoStatus.Status != STATUS_SUCCESS) {
         LOG_ERROR("Send failed", TraceLoggingNTStatus(irp->IoStatus.Status, "status"));
         InterlockedIncrementNoFence(buffer->ControlChannel ? &device->Stats.LostOutControlPackets : &device->Stats.LostOutDataPackets);
+
+        // the address may be gone, like Linux's reset_local
+        if (buffer->SendPeerId >= 0) {
+            OvpnPeerResetLocal(device, buffer->SendPeerId, &buffer->SendFrom);
+        }
     }
     else if (!buffer->ControlChannel) {
         InterlockedExchangeAddNoFence64(&device->Stats.TransportBytesSent, bytesSend);
@@ -1593,6 +1598,30 @@ OvpnSocketSendTcpBatch(OvpnSocket* ovpnSocket, OVPN_TX_BUFFER* head)
     LOG_IF_NOT_NT_SUCCESS(connectionDispatch->WskSend(ovpnSocket->Socket, &wskBuf, WSK_FLAG_NODELAY, irp));
 }
 
+_Use_decl_annotations_
+VOID
+OvpnLocalAddrFromSockaddr(const SOCKADDR* sa, OVPN_LOCAL_ADDR* local)
+{
+    static const IN6_ADDR any6 = {};
+
+    RtlZeroMemory(local, sizeof(*local));
+    if (sa->sa_family == AF_INET) {
+        const SOCKADDR_IN* a = (const SOCKADDR_IN*)sa;
+        if (a->sin_addr.s_addr != INADDR_ANY) {
+            local->Family = AF_INET;
+            local->IPv4 = a->sin_addr;
+        }
+    }
+    else if (sa->sa_family == AF_INET6) {
+        const SOCKADDR_IN6* a = (const SOCKADDR_IN6*)sa;
+        if (!RtlEqualMemory(&a->sin6_addr, &any6, sizeof(any6))) {
+            local->Family = AF_INET6;
+            local->IPv6 = a->sin6_addr;
+            local->IfIndex = a->sin6_scope_id;
+        }
+    }
+}
+
 // The control information that sends a datagram from this address, written into the buffer;
 // its length, 0 for the OS's choice.
 static
@@ -1626,7 +1655,7 @@ OvpnSocketLocalToControl(_In_opt_ const OVPN_LOCAL_ADDR* local, _Out_writes_byte
 
 _Use_decl_annotations_
 NTSTATUS
-OvpnSocketSend(OvpnSocket* ovpnSocket, OVPN_TX_BUFFER* buffer, SOCKADDR* sa, const OVPN_LOCAL_ADDR* local) {
+OvpnSocketSend(OvpnSocket* ovpnSocket, OVPN_TX_BUFFER* buffer, SOCKADDR* sa, const OVPN_LOCAL_ADDR* local, INT32 peerId) {
     OVPN_DEVICE* device = (OVPN_DEVICE*)OvpnTxBufferPoolGetContext(buffer->Pool);
 
     PWSK_SOCKET socket = ovpnSocket->Socket;
@@ -1650,6 +1679,8 @@ OvpnSocketSend(OvpnSocket* ovpnSocket, OVPN_TX_BUFFER* buffer, SOCKADDR* sa, con
     // completion routine will be called in any case and will free IRP
     IoSetCompletionRoutine(irp, OvpnSocketSendComplete, buffer, TRUE, TRUE, TRUE);
 
+    buffer->SendPeerId = -1;
+
     buffer->Tcp = ovpnSocket->Tcp;
 
     // prepend TCP packet with size, as required by OpenVPN protocol
@@ -1667,6 +1698,10 @@ OvpnSocketSend(OvpnSocket* ovpnSocket, OVPN_TX_BUFFER* buffer, SOCKADDR* sa, con
     else {
         ULONG ctlLen = OvpnSocketLocalToControl(local, buffer->SendControl);
         PCMSGHDR ctl = (ctlLen != 0) ? (PCMSGHDR)buffer->SendControl : NULL;
+        if (ctlLen != 0) {
+            buffer->SendPeerId = peerId;
+            buffer->SendFrom = *local;
+        }
         PWSK_PROVIDER_DATAGRAM_DISPATCH datagramDispatch = (PWSK_PROVIDER_DATAGRAM_DISPATCH)socket->Dispatch;
 
         if (buffer->WskBufList.Buffer.Length != 0) {

@@ -227,6 +227,11 @@ _IRQL_requires_(DISPATCH_LEVEL)
 VOID
 OvpnPeerSetLocal(_In_ OvpnPeerContext* peer, _In_ const OVPN_LOCAL_ADDR* local);
 
+// A send from this local address failed: the OS picks until the peer is heard again.
+_IRQL_requires_max_(DISPATCH_LEVEL)
+VOID
+OvpnPeerResetLocal(_In_ POVPN_DEVICE device, INT32 peerId, _In_ const OVPN_LOCAL_ADDR* failed);
+
 static inline KIRQL
 OvpnAcquireSpinLock(BOOLEAN dpc, PEX_SPIN_LOCK spinLock, BOOLEAN exclusive)
 {

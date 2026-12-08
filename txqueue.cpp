@@ -243,6 +243,7 @@ struct OVPN_TX_BATCH
     OVPN_TX_BUFFER* Tail;
     SOCKADDR_STORAGE Sockaddr;
     OVPN_LOCAL_ADDR Local;
+    INT32 PeerId;
 };
 
 // Send what is chained, if anything.
@@ -259,7 +260,7 @@ OvpnTxBatchFlush(_Inout_ OVPN_TX_BATCH* batch)
     }
     else {
         // this will use WskSendMessages to send the buffer list we constructed before
-        LOG_IF_NOT_NT_SUCCESS(OvpnSocketSend(batch->Sock, batch->Head, (SOCKADDR*)&batch->Sockaddr, &batch->Local));
+        LOG_IF_NOT_NT_SUCCESS(OvpnSocketSend(batch->Sock, batch->Head, (SOCKADDR*)&batch->Sockaddr, &batch->Local, batch->PeerId));
     }
 
     batch->Head = NULL;
@@ -307,7 +308,7 @@ _Must_inspect_result_
 static
 NTSTATUS
 OvpnTxSubmit(_Inout_ OVPN_TX_BATCH* batch, _In_ OVPN_TX_BUFFER* buffer, _In_ const OVPN_REMOTE_ADDR& remoteAddr,
-    _In_ const OVPN_LOCAL_ADDR& local)
+    _In_ const OVPN_LOCAL_ADDR& local, INT32 peerId)
 {
     // TCP: chain the buffers too, and send up to OVPN_TX_TCP_BATCH_MAX as one stream write. The
     // head keeps the chain's length in WskBufList.Buffer.Length: only the UDP path reads that field,
@@ -349,6 +350,7 @@ OvpnTxSubmit(_Inout_ OVPN_TX_BATCH* batch, _In_ OVPN_TX_BUFFER* buffer, _In_ con
         batch->Head = buffer;
         OvpnSocketCopyRemoteToSockaddr(remoteAddr, &batch->Sockaddr);
         batch->Local = local;
+        batch->PeerId = peerId;
     }
     else {
         batch->Tail->WskBufList.Next = &buffer->WskBufList;
@@ -400,7 +402,7 @@ OvpnTxEncryptAndSend(_In_ POVPN_DEVICE device, _Inout_ OVPN_TX_BATCH* batch, _In
 
     InterlockedExchangeAddNoFence64(&peer->LinkTxBytes, buffer->Len);
 
-    status = OvpnTxSubmit(batch, buffer, remoteAddr, local);
+    status = OvpnTxSubmit(batch, buffer, remoteAddr, local, peer->PeerId);
 
     OvpnTimerResetXmit(peer->Timer);
 

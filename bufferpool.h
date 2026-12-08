@@ -91,6 +91,10 @@ struct OVPN_TX_BUFFER
     // the source address of a send, which WSK reads until it completes
     DECLSPEC_ALIGN(8) UCHAR SendControl[OVPN_SEND_CONTROL_MAX];
 
+    // the peer whose address it was sent from, -1 for none; a failed send makes the OS pick again
+    INT32 SendPeerId;
+    OVPN_LOCAL_ADDR SendFrom;
+
 #pragma warning(suppress:4200) //nonstandard extension used: zero-sized array in struct/union
     UCHAR Head[];
 };

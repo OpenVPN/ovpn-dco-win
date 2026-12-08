@@ -2116,6 +2116,25 @@ static int run_multisocket(HANDLE h, USHORT port)
     // a peer on it, and one on dual-stack socket 3; data to 127.0.0.x moves where they hear from
     DWORD lbErr = ms_loopback_addr(0x7F000002, true);
     ms_check(!lbErr || lbErr == ERROR_OBJECT_ALREADY_EXISTS, "127.0.0.2 is put on the loopback interface");
+    auto addPeer = [&](int id, const SOCKADDR_INET* a, int sock, ULONG local) {
+        np.V1.PeerId = id;
+        np.RxId = np.TxId = id;
+        np.SocketId = sock;
+        memset(&np.V1.Local, 0, sizeof(np.V1.Local));
+        memset(&np.V1.Remote, 0, sizeof(np.V1.Remote));
+        np.V1.Local.Addr4.sin_family = AF_INET;
+        np.V1.Local.Addr4.sin_addr.s_addr = htonl(local);
+        np.V1.Remote.Addr4 = a->Ipv4;
+        np.V1.VpnAddr4.S_un.S_addr = htonl(0x0A580010 + id);
+        cd.V1.PeerId = id;
+        OVPN_MP_SET_PEER spl = { id, 1, 10, -1 };
+        DWORD e = call(h, OVPN_IOCTL_MP_NEW_PEER_V3, &np, sizeof(np), NULL, 0);
+        if (!e)
+            e = call(h, OVPN_IOCTL_NEW_KEY_V2, &cd, sizeof(cd), NULL, 0);
+        if (!e)
+            e = call(h, OVPN_IOCTL_MP_SET_PEER, &spl, sizeof(spl), NULL, 0);
+        return e;
+    };
     SOCKADDR_INET a8, a9, k;
     SOCKET c8 = ms_client(AF_INET, &a8), c9 = ms_client(AF_INET, &a9);
     struct { int id; SOCKET s; SOCKADDR_INET* a; int sock; USHORT port; } lp[] = {
@@ -2123,21 +2142,7 @@ static int run_multisocket(HANDLE h, USHORT port)
         { 9, c9, &a9, 3, ntohs(bound3.sin6_port) },
     };
     for (auto& p : lp) {
-        np.V1.PeerId = p.id;
-        np.RxId = np.TxId = p.id;
-        np.SocketId = p.sock;
-        memset(&np.V1.Local, 0, sizeof(np.V1.Local));
-        memset(&np.V1.Remote, 0, sizeof(np.V1.Remote));
-        np.V1.Local.Addr4.sin_family = AF_INET;
-        np.V1.Remote.Addr4 = p.a->Ipv4;
-        np.V1.VpnAddr4.S_un.S_addr = htonl(0x0A580010 + p.id);
-        cd.V1.PeerId = p.id;
-        OVPN_MP_SET_PEER spl = { p.id, 1, 10, -1 };
-        err = call(h, OVPN_IOCTL_MP_NEW_PEER_V3, &np, sizeof(np), NULL, 0);
-        if (!err)
-            err = call(h, OVPN_IOCTL_NEW_KEY_V2, &cd, sizeof(cd), NULL, 0);
-        if (!err)
-            err = call(h, OVPN_IOCTL_MP_SET_PEER, &spl, sizeof(spl), NULL, 0);
+        err = addPeer(p.id, p.a, p.sock, INADDR_ANY);
         char what[128];
         sprintf_s(what, "peer %d on socket %d gets keepalives from 127.0.0.1 before it sends anything", p.id, p.sock);
         ms_check(!err && ms_wait_keepalive(p.s, p.port, 3000, p.id, &k) && ms_ip4(&k) == 0x7F000001, what);
@@ -2157,6 +2162,17 @@ static int run_multisocket(HANDLE h, USHORT port)
     }
     closesocket(c8);
     closesocket(c9);
+
+    // a local address named in MP_NEW_PEER_V3 is used from the start; one the host
+    // does not have is given up, and the OS picks
+    SOCKADDR_INET a10, a11;
+    SOCKET c10 = ms_client(AF_INET, &a10), c11 = ms_client(AF_INET, &a11);
+    ms_check(!addPeer(10, &a10, 2, 0x7F000002) && ms_wait_keepalive(c10, anyPort, 3000, 10, &k) &&
+             ms_ip4(&k) == 0x7F000002, "peer 10, added with local 127.0.0.2, gets keepalives from there at once");
+    ms_check(!addPeer(11, &a11, 2, 0x7F000003) && ms_wait_keepalive(c11, anyPort, 4000, 11, &k) &&
+             ms_ip4(&k) == 0x7F000001, "peer 11, added with local 127.0.0.3, which the host lacks, gets them from 127.0.0.1");
+    closesocket(c10);
+    closesocket(c11);
     if (!lbErr)
         ms_loopback_addr(0x7F000002, false);
 
