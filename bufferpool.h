@@ -190,6 +190,11 @@ OvpnListMoveAll(_Inout_ PLIST_ENTRY from, _Out_ PLIST_ENTRY to)
 LIST_ENTRY*
 OvpnBufferQueueDequeue(OVPN_BUFFER_QUEUE handle);
 
+// Moves the entries match() picks onto removed, in one go under the queue's lock, so the
+// rest keep their order for a reader dequeuing meanwhile.
+VOID
+OvpnBufferQueueExtract(OVPN_BUFFER_QUEUE handle, BOOLEAN (*match)(PLIST_ENTRY, PVOID), PVOID ctx, PLIST_ENTRY removed);
+
 VOID
 OvpnRxBufferPoolDelete(OVPN_BUFFER_POOL handle);
 

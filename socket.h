@@ -65,6 +65,12 @@ struct OvpnSocket
 	// an IPv6 UDP socket that takes IPv4 too, which WSK wants addressed as ::ffff:a.b.c.d
 	BOOLEAN DualStack;
 
+	// closed by OVPN_IOCTL_MP_STOP_SOCKET_V3, so its close frees its id
+	BOOLEAN Stopped;
+
+	// the session whose id it has
+	ULONG Session;
+
 	OvpnSocketTcpState TcpState;
 
 	// What keeps this socket open: the device's slot while it is the current one, and
@@ -143,11 +149,22 @@ _IRQL_requires_max_(DISPATCH_LEVEL)
 VOID
 OvpnSocketPublish(_In_ OVPN_DEVICE* device, _In_opt_ OvpnSocket* sock);
 
-// The next free id for a socket of a multi-socket server. Fails when all are used, or
-// when the session already has a socket the single-socket way.
+// The next free id for a socket of a multi-socket server, and the session it is for.
+// Fails when all are taken, or when the session already has a socket the single-socket way.
 _Must_inspect_result_
 NTSTATUS
-OvpnSocketReserveId(_In_ OVPN_DEVICE* device, _Out_ UCHAR* id);
+OvpnSocketReserveId(_In_ OVPN_DEVICE* device, _Out_ UCHAR* id, _Out_ ULONG* session);
+
+// Gives back an id whose socket never opened.
+VOID
+OvpnSocketUnreserveId(_In_ OVPN_DEVICE* device, UCHAR id, ULONG session);
+
+// Closes a multi-socket server's socket, unless a peer is still on it, and waits a while
+// for the close so its port is free.
+_Must_inspect_result_
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+OvpnSocketStop(_In_ OVPN_DEVICE* device, ULONG id);
 
 // Puts a socket into the slot its id reserved, with a reference of the slot's own.
 _Must_inspect_result_

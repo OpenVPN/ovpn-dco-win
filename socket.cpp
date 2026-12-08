@@ -989,6 +989,46 @@ OvpnSocketSendComplete(_In_ PDEVICE_OBJECT deviceObj, _In_ PIRP irp, _In_ PVOID 
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
 
+// a control packet queued for a read that one socket received
+static
+BOOLEAN
+OvpnSocketControlPacketIsFrom(PLIST_ENTRY entry, PVOID ctx)
+{
+    OVPN_RX_BUFFER* buffer = CONTAINING_RECORD(entry, OVPN_RX_BUFFER, QueueListEntry);
+    return (buffer->Len >= sizeof(OVPN_MP_CONTROL_HDR_V3)) &&
+        (((POVPN_MP_CONTROL_HDR_V3)buffer->Data)->SocketId == *(UCHAR*)ctx);
+}
+
+// Frees a stopped socket's id once it is closed, dropping the control packets it left
+// queued: nothing read after this carries the id until a new socket gets it.
+static
+VOID
+OvpnSocketFreeId(_In_ OVPN_DEVICE* device, _In_ OvpnSocket* sock)
+{
+    UCHAR id = sock->Id;
+    LIST_ENTRY dropped;
+    InitializeListHead(&dropped);
+
+    KIRQL kirql = ExAcquireSpinLockExclusive(&device->SpinLock);
+    BOOLEAN const current = (sock->Session == device->SocketSession);
+    if (current) {
+        OvpnBufferQueueExtract(device->ControlRxBufferQueue, OvpnSocketControlPacketIsFrom, &id, &dropped);
+        device->SocketIdsInUse &= ~(1UL << id);
+    }
+    ExReleaseSpinLockExclusive(&device->SpinLock, kirql);
+
+    ULONG count = 0;
+    while (!IsListEmpty(&dropped)) {
+        OvpnRxBufferPoolPut(CONTAINING_RECORD(RemoveHeadList(&dropped), OVPN_RX_BUFFER, QueueListEntry));
+        count++;
+    }
+
+    LOG_INFO("Socket id freed", TraceLoggingValue(id, "id"), TraceLoggingValue(current, "current"),
+        TraceLoggingValue(count, "droppedControlPackets"));
+
+    KeSetEvent(&device->SocketClosedEvent, IO_NO_INCREMENT, FALSE);
+}
+
 _IRQL_requires_(PASSIVE_LEVEL)
 static
 VOID
@@ -998,6 +1038,11 @@ OvpnSocketCloseAndFree(_In_ OvpnSocket* sock)
 
     PIO_WORKITEM workItem = sock->CloseWorkItem;
     POVPN_DEVICE device = sock->Device;
+
+    // closed, so its callbacks are done: what it queued can go, then its id
+    if (sock->Stopped) {
+        OvpnSocketFreeId(device, sock);
+    }
 
     // Out of the list first: a removal cancels under the lock, so it must not be able
     // to reach this socket once its connect IRP is gone.
@@ -1171,7 +1216,9 @@ OvpnSocketRetireAll(OVPN_DEVICE* device)
             WriteNoFence(&previous[i]->Retired, 1);
         }
     }
+    device->SocketIdsInUse = 0;
     device->NextSocketId = 0;
+    device->SocketSession++;
     device->MultiSocket = FALSE;
     ExReleaseSpinLockExclusive(&device->SpinLock, kirql);
 
@@ -1207,24 +1254,103 @@ OvpnSocketAny(OVPN_DEVICE* device)
 
 _Use_decl_annotations_
 NTSTATUS
-OvpnSocketReserveId(OVPN_DEVICE* device, UCHAR* id)
+OvpnSocketReserveId(OVPN_DEVICE* device, UCHAR* id, ULONG* session)
 {
-    NTSTATUS status = STATUS_SUCCESS;
+    C_ASSERT(OVPN_SOCKET_SLOTS <= 32);
+
+    NTSTATUS status = STATUS_TOO_MANY_ADDRESSES;
 
     KIRQL kirql = ExAcquireSpinLockExclusive(&device->SpinLock);
     if (!device->MultiSocket && (device->SocketSlots[0] != NULL)) {
         status = STATUS_INVALID_DEVICE_STATE;
     }
-    else if (device->NextSocketId >= OVPN_SOCKET_SLOTS) {
-        status = STATUS_TOO_MANY_ADDRESSES;
-    }
     else {
-        device->MultiSocket = TRUE;
-        *id = device->NextSocketId++;
+        for (ULONG i = 0; i < OVPN_SOCKET_SLOTS; i++) {
+            UCHAR const candidate = (UCHAR)((device->NextSocketId + i) % OVPN_SOCKET_SLOTS);
+            if ((device->SocketIdsInUse & (1UL << candidate)) == 0) {
+                device->SocketIdsInUse |= 1UL << candidate;
+                device->NextSocketId = (UCHAR)((candidate + 1) % OVPN_SOCKET_SLOTS);
+                device->MultiSocket = TRUE;
+                *id = candidate;
+                *session = device->SocketSession;
+                status = STATUS_SUCCESS;
+                break;
+            }
+        }
     }
     ExReleaseSpinLockExclusive(&device->SpinLock, kirql);
 
     return status;
+}
+
+_Use_decl_annotations_
+VOID
+OvpnSocketUnreserveId(OVPN_DEVICE* device, UCHAR id, ULONG session)
+{
+    KIRQL kirql = ExAcquireSpinLockExclusive(&device->SpinLock);
+    if (session == device->SocketSession) {
+        device->SocketIdsInUse &= ~(1UL << id);
+    }
+    ExReleaseSpinLockExclusive(&device->SpinLock, kirql);
+}
+
+_Use_decl_annotations_
+NTSTATUS
+OvpnSocketStop(OVPN_DEVICE* device, ULONG id)
+{
+    NTSTATUS status = STATUS_SUCCESS;
+    OvpnSocket* sock = NULL;
+
+    KIRQL kirql = ExAcquireSpinLockExclusive(&device->SpinLock);
+    if (!device->MultiSocket) {
+        status = STATUS_INVALID_DEVICE_STATE;
+    }
+    else if ((id >= OVPN_SOCKET_SLOTS) || (device->SocketSlots[id] == NULL)) {
+        status = STATUS_INVALID_PARAMETER;
+    }
+    else {
+        sock = device->SocketSlots[id];
+
+        // its peers send over it, so they go first
+        PVOID restartKey = NULL;
+        OvpnPeerContext** ptr;
+        while ((ptr = (OvpnPeerContext**)RtlEnumerateGenericTableWithoutSplaying(&device->Peers, &restartKey)) != NULL) {
+            if ((*ptr)->Socket == sock) {
+                status = STATUS_DEVICE_BUSY;
+                break;
+            }
+        }
+
+        if (NT_SUCCESS(status)) {
+            device->SocketSlots[id] = NULL;
+            WriteNoFence(&sock->Retired, 1);
+            sock->Stopped = TRUE;
+            KeClearEvent(&device->SocketClosedEvent);
+        }
+        else {
+            sock = NULL;
+        }
+    }
+    ExReleaseSpinLockExclusive(&device->SpinLock, kirql);
+
+    if (sock == NULL) {
+        LOG_ERROR("Socket not stopped", TraceLoggingValue(id, "id"), TraceLoggingNTStatus(status, "status"));
+        return status;
+    }
+
+    LOG_INFO("Socket stopped", TraceLoggingValue(id, "id"));
+
+    // the slot's reference: usually the last, unless a send is still on its way
+    OvpnSocketRelease(sock);
+
+    // a send that never completes only costs the caller its port for a while
+    LARGE_INTEGER timeout;
+    timeout.QuadPart = -10LL * 1000 * 1000 * 5;
+    if (KeWaitForSingleObject(&device->SocketClosedEvent, Executive, KernelMode, FALSE, &timeout) == STATUS_TIMEOUT) {
+        LOG_WARN("Stopped socket still closing", TraceLoggingValue(id, "id"));
+    }
+
+    return STATUS_SUCCESS;
 }
 
 _Use_decl_annotations_
@@ -1237,7 +1363,8 @@ OvpnSocketInstall(OVPN_DEVICE* device, OvpnSocket* sock)
 
     // the session may have ended since the id was reserved
     KIRQL kirql = ExAcquireSpinLockExclusive(&device->SpinLock);
-    if (device->MultiSocket && (sock->Id < device->NextSocketId) && (device->SocketSlots[sock->Id] == NULL)) {
+    if (device->MultiSocket && (sock->Session == device->SocketSession) &&
+        (device->SocketIdsInUse & (1UL << sock->Id)) && (device->SocketSlots[sock->Id] == NULL)) {
         device->SocketSlots[sock->Id] = sock;
     }
     else {

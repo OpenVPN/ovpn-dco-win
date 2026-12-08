@@ -459,6 +459,7 @@ OvpnDeviceCheckMode(OVPN_MODE mode, ULONG code)
         case OVPN_IOCTL_MP_START_VPN_V3:
         case OVPN_IOCTL_MP_NEW_PEER:
         case OVPN_IOCTL_MP_NEW_PEER_V3:
+        case OVPN_IOCTL_MP_STOP_SOCKET_V3:
         case OVPN_IOCTL_MP_SET_PEER:
         case OVPN_IOCTL_MP_DEL_PEER:
         case OVPN_IOCTL_MP_SWAP_KEYS:
@@ -652,14 +653,19 @@ OvpnMPStartVPNV3(POVPN_DEVICE device, WDFREQUEST request, ULONG_PTR* bytesReturn
         goto done;
     }
 
-    GOTO_IF_NOT_NT_SUCCESS(done, status, OvpnSocketReserveId(device, &id));
+    ULONG session = 0;
+    GOTO_IF_NOT_NT_SUCCESS(done, status, OvpnSocketReserveId(device, &id, &session));
 
     status = OvpnSocketCreate(device, id, af, FALSE, (PSOCKADDR)&in->ListenAddress, NULL, 0,
         in->IPv6Only > 0 ? TRUE : FALSE, &socket);
     if (!NT_SUCCESS(status)) {
         LOG_ERROR("Socket create failed", TraceLoggingNTStatus(status, "status"), TraceLoggingValue(id, "id"));
+
+        // it never received anything, so the id is free again at once
+        OvpnSocketUnreserveId(device, id, session);
         goto done;
     }
+    socket->Session = session;
 
     GOTO_IF_NOT_NT_SUCCESS(done, status, OvpnSocketInstall(device, socket));
 
@@ -855,6 +861,16 @@ OvpnEvtIoDeviceControl(WDFQUEUE queue, WDFREQUEST request, size_t outputBufferLe
     case OVPN_IOCTL_MP_START_VPN_V3:
         status = OvpnMPStartVPNV3(device, request, &bytesReturned);
         break;
+
+    case OVPN_IOCTL_MP_STOP_SOCKET_V3:
+    {
+        POVPN_MP_STOP_SOCKET_V3 stop = NULL;
+        status = WdfRequestRetrieveInputBuffer(request, sizeof(OVPN_MP_STOP_SOCKET_V3), (PVOID*)&stop, NULL);
+        if (NT_SUCCESS(status)) {
+            status = OvpnSocketStop(device, (ULONG)stop->SocketId);
+        }
+        break;
+    }
 
     case OVPN_IOCTL_MP_NEW_PEER:
         status = OvpnMPPeerNew(device, request);
@@ -1087,6 +1103,7 @@ OvpnEvtDeviceAdd(WDFDRIVER wdfDriver, PWDFDEVICE_INIT deviceInit) {
     // the cleanup that runs then walks these.
     ExInitializeRundownProtection(&OvpnGetDeviceContext(wdfDevice)->SocketRundown);
     InitializeListHead(&OvpnGetDeviceContext(wdfDevice)->Sockets);
+    KeInitializeEvent(&OvpnGetDeviceContext(wdfDevice)->SocketClosedEvent, NotificationEvent, FALSE);
 
     POVPN_DRIVER driverCtx = OvpnGetDriverContext(WdfGetDriver());
     InterlockedIncrement(&driverCtx->DeviceCount);

@@ -2019,6 +2019,56 @@ static int run_multisocket(HANDLE h, USHORT port)
     ms_check(call(h, OVPN_IOCTL_MP_START_VPN_V3, &sv, sizeof(sv), &out, sizeof(out)) != 0,
              "one socket more than OVPN_MP_MAX_SOCKETS is refused");
 
+    // --- closing a socket: not while a peer is on it, and its id comes back
+    auto stop = [&](int id) {
+        OVPN_MP_STOP_SOCKET_V3 st = { id };
+        return call(h, OVPN_IOCTL_MP_STOP_SOCKET_V3, &st, sizeof(st), NULL, 0);
+    };
+    auto start = [&](USHORT port4) {
+        memset(&sv, 0, sizeof(sv));
+        fill_sockaddr((SOCKADDR_IN*)&sv.ListenAddress, INADDR_LOOPBACK, port4);
+        sv.Proto = OVPN_PROTO_UDP;
+        memset(&out, 0, sizeof(out));
+        out.SocketId = -1;
+        return call(h, OVPN_IOCTL_MP_START_VPN_V3, &sv, sizeof(sv), &out, sizeof(out)) ? -1 : out.SocketId;
+    };
+    ms_check(stop(2) == ERROR_BUSY, "MP_STOP_SOCKET_V3 on socket 2 is refused as busy while peer 7 is on it");
+    OVPN_MP_DEL_PEER dp7 = { 7 };
+    err = call(h, OVPN_IOCTL_MP_DEL_PEER, &dp7, sizeof(dp7), NULL, 0);
+
+    // a control packet socket 2 received and nobody read yet goes with it
+    ctrl[1] = 7;
+    sendto(c4, (char*)ctrl, sizeof(ctrl), 0, (SOCKADDR*)&bound2, sizeof(bound2));
+    Sleep(200);
+    ms_check(!err && stop(2) == 0, "once peer 7 is deleted, socket 2 is stopped");
+    ms_check(stop(2) == ERROR_INVALID_PARAMETER && stop(OVPN_MP_MAX_SOCKETS) == ERROR_INVALID_PARAMETER,
+             "stopping it again, or an id out of range, is refused");
+    ms_check(ms_ctrl_write(h, &a4, 2, 0, ctrl, sizeof(ctrl)) != 0, "a control write naming socket 2 is refused");
+    ctrl[1] = 8;
+    sendto(c4, (char*)ctrl, sizeof(ctrl), 0, (SOCKADDR*)&srv4, ms_len(&srv4));
+    n = ms_ctrl_read(h, &hdr, payload, sizeof(payload));
+    ms_check(n == sizeof(ctrl) && hdr.SocketId == 0 && payload[1] == 8,
+             "the next read is socket 0's packet: the one queued from socket 2 was dropped");
+
+    SOCKET probe = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    ms_check(probe != INVALID_SOCKET && bind(probe, (SOCKADDR*)&bound2, sizeof(bound2)) == 0,
+             "its port is free once MP_STOP_SOCKET_V3 returns");
+    closesocket(probe);
+
+    // the only free id is 2, so it is reused; then with 2 and 4 free and the search past 2, 4 comes first
+    int reused = start(ntohs(bound2.sin_port));
+    ms_check(reused == 2, "MP_START_VPN_V3 reuses id 2, bound to its old port");
+    ctrl[1] = 9;
+    sendto(c4, (char*)ctrl, sizeof(ctrl), 0, (SOCKADDR*)&bound2, sizeof(bound2));
+    n = ms_ctrl_read(h, &hdr, payload, sizeof(payload));
+    ms_check(n == sizeof(ctrl) && hdr.SocketId == 2 && payload[1] == 9, "the new socket 2 reads its own packets");
+    ms_check(stop(4) == 0 && stop(2) == 0, "sockets 4 and 2 are stopped");
+    ms_check(start(0) == 4, "the next id is 4, after the last one handed out, not the lowest free");
+
+    // a START that fails gives its id straight back
+    ms_check(start(port) == -1, "MP_START_VPN_V3 on socket 0's port fails");
+    ms_check(start(0) == 2, "and id 2, which it took for that attempt, is the next one handed out");
+
     closesocket(c4);
     closesocket(c6);
     closesocket(c6b);

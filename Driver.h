@@ -117,10 +117,21 @@ struct OVPN_DEVICE {
     _Guarded_by_(SpinLock)
     OvpnSocket* SocketSlots[OVPN_SOCKET_SLOTS];
 
-    // the id the next OVPN_IOCTL_MP_START_VPN_V3 gets; ids are not reused until the
-    // session ends, so one whose socket failed to open stays unused
+    // Socket ids taken, one bit each: from OVPN_IOCTL_MP_START_VPN_V3 until a stopped
+    // socket's close is done, so nothing the old socket received carries a reused id.
+    _Guarded_by_(SpinLock)
+    ULONG SocketIdsInUse;
+
+    // where the search for a free id starts, so a freed one is the last to come back
     _Guarded_by_(SpinLock)
     UCHAR NextSocketId;
+
+    // bumped when a session's sockets go, so a late close does not free a new session's id
+    _Guarded_by_(SpinLock)
+    ULONG SocketSession;
+
+    // set when a stopped socket is closed; OVPN_IOCTL_MP_STOP_SOCKET_V3 waits on it
+    KEVENT SocketClosedEvent;
 
     // set by the first OVPN_IOCTL_MP_START_VPN_V3 of a session, which can then add more
     _Guarded_by_(SpinLock)

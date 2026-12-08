@@ -186,6 +186,12 @@ typedef struct _OVPN_MP_START_VPN_V3 {
     int SocketId;       // out: 0..OVPN_MP_MAX_SOCKETS-1
 } OVPN_MP_START_VPN_V3, * POVPN_MP_START_VPN_V3;
 
+// Closes a socket OVPN_IOCTL_MP_START_VPN_V3 opened. Refused while a peer is on it. Once its
+// close is done, nothing it received is left to read and its id may be handed out again.
+typedef struct _OVPN_MP_STOP_SOCKET_V3 {
+    int SocketId;
+} OVPN_MP_STOP_SOCKET_V3, * POVPN_MP_STOP_SOCKET_V3;
+
 // In front of every control packet a server started with OVPN_IOCTL_MP_START_VPN_V3 reads
 // or writes, in place of the bare SOCKADDR_IN/SOCKADDR_IN6 of OVPN_IOCTL_MP_START_VPN.
 typedef struct _OVPN_MP_CONTROL_HDR_V3 {
@@ -264,3 +270,4 @@ typedef struct _OVPN_GET_PEER_STATS {
 
 #define OVPN_IOCTL_MP_START_VPN_V3 CTL_CODE(FILE_DEVICE_UNKNOWN, 20, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define OVPN_IOCTL_MP_NEW_PEER_V3  CTL_CODE(FILE_DEVICE_UNKNOWN, 21, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define OVPN_IOCTL_MP_STOP_SOCKET_V3 CTL_CODE(FILE_DEVICE_UNKNOWN, 22, METHOD_BUFFERED, FILE_ANY_ACCESS)

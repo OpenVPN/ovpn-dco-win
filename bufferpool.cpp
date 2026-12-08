@@ -90,6 +90,25 @@ OvpnBufferQueueDequeue(OVPN_BUFFER_QUEUE handle)
     return entry;
 }
 
+VOID
+OvpnBufferQueueExtract(OVPN_BUFFER_QUEUE handle, BOOLEAN (*match)(PLIST_ENTRY, PVOID), PVOID ctx, PLIST_ENTRY removed)
+{
+    OVPN_BUFFER_QUEUE_IMPL* queue = (OVPN_BUFFER_QUEUE_IMPL*)handle;
+
+    KIRQL irql;
+    KeAcquireSpinLock(&queue->Lock, &irql);
+    PLIST_ENTRY entry = queue->ListHead.Flink;
+    while (entry != &queue->ListHead) {
+        PLIST_ENTRY next = entry->Flink;
+        if (match(entry, ctx)) {
+            RemoveEntryList(entry);
+            InsertTailList(removed, entry);
+        }
+        entry = next;
+    }
+    KeReleaseSpinLock(&queue->Lock, irql);
+}
+
 static
 NTSTATUS
 OvpnBufferPoolCreate(OVPN_BUFFER_POOL* handle, UINT32 itemSize, CHAR* tag, VOID* ctx)
