@@ -82,6 +82,7 @@ static VOID OvpnTimerXmit(WDFTIMER timer)
 
     auto peerId = peer->PeerId;
     SOCKADDR_STORAGE sa = {0};
+    OVPN_LOCAL_ADDR local = {};
 
     OvpnCryptoTxContext* tx = &peer->CryptoContext.Tx;
     if (tx->Encrypt) {
@@ -115,6 +116,7 @@ static VOID OvpnTimerXmit(WDFTIMER timer)
 
         if (NT_SUCCESS(status)) {
             OvpnSocketCopyRemoteToSockaddr(peer->TransportAddrs.Remote, &sa);
+            local = peer->Local;
         }
     }
     else {
@@ -127,7 +129,7 @@ static VOID OvpnTimerXmit(WDFTIMER timer)
     if (NT_SUCCESS(status)) {
         // the peer holds the socket open, and the tick cannot outlive the peer:
         // OvpnPeerCtxFreeAtPassive detaches the timer and waits for a running tick
-        LOG_IF_NOT_NT_SUCCESS(status = OvpnSocketSend(peer->Socket, buffer, (SOCKADDR*)&sa));
+        LOG_IF_NOT_NT_SUCCESS(status = OvpnSocketSend(peer->Socket, buffer, (SOCKADDR*)&sa, &local));
         if (NT_SUCCESS(status)) {
             LOG_INFO("Ping sent", TraceLoggingValue(peerId, "peer-id"));
         }

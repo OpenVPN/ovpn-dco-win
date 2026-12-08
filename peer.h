@@ -79,6 +79,9 @@ struct OvpnPeerContext
     // the transport this peer sends on, fixed for the peer's life
     OvpnSocket* Socket;
 
+    // the address to send from: where its last packet came to. Under TxLock.
+    OVPN_LOCAL_ADDR Local;
+
     LONG RefCounter;
 
     // the core its packets arrive on, MAXULONG before the first; transmit workers stay off it
@@ -218,6 +221,11 @@ OvpnPeerGetDelReasonString(OVPN_DEL_PEER_REASON reason);
 
 NTSTATUS
 OvpnPeerHandleFloat(OVPN_DEVICE* device, OvpnPeerContext* peer, PSOCKADDR sa, BOOLEAN dpc);
+
+// The address to send to the peer from, learned from its authenticated packets.
+_IRQL_requires_(DISPATCH_LEVEL)
+VOID
+OvpnPeerSetLocal(_In_ OvpnPeerContext* peer, _In_ const OVPN_LOCAL_ADDR* local);
 
 static inline KIRQL
 OvpnAcquireSpinLock(BOOLEAN dpc, PEX_SPIN_LOCK spinLock, BOOLEAN exclusive)

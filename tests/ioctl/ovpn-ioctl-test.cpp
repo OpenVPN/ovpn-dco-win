@@ -18,6 +18,8 @@
 #include <ws2tcpip.h>    // InetPtonA, for --peer
 #include <windows.h>
 #include <bcrypt.h>     // AES-GCM, for the data packets --mode multisocket sends
+#include <iphlpapi.h>   // a second loopback address, for --mode multisocket
+#pragma comment(lib, "iphlpapi.lib")
 
 #pragma comment(lib, "bcrypt.lib")
 // CTL_CODE and friends. Included explicitly rather than relying on windows.h, which
@@ -1446,6 +1448,32 @@ static bool ms_same(const SOCKADDR_INET* a, const SOCKADDR_INET* b)
     return !memcmp(&a->Ipv6.sin6_addr, &b->Ipv6.sin6_addr, sizeof(IN6_ADDR));
 }
 
+// an IPv4 address in host order, or 0 for anything else
+static ULONG ms_ip4(const SOCKADDR_INET* a)
+{
+    return a->si_family == AF_INET ? ntohl(a->Ipv4.sin_addr.s_addr) : 0;
+}
+
+// Puts an address on the loopback interface, or takes it off. Windows takes any 127.x as a
+// destination, but sends only from an address an interface has.
+static DWORD ms_loopback_addr(ULONG ip, bool add)
+{
+    MIB_UNICASTIPADDRESS_ROW row;
+    InitializeUnicastIpAddressEntry(&row);
+    row.Address.Ipv4.sin_family = AF_INET;
+    row.Address.Ipv4.sin_addr.s_addr = htonl(ip);
+    DWORD err = GetBestInterfaceEx((SOCKADDR*)&row.Address.Ipv4, &row.InterfaceIndex);
+    if (err)
+        return err;
+    if (!add)
+        return DeleteUnicastIpAddressEntry(&row);
+    row.OnLinkPrefixLength = 8;
+    row.SkipAsSource = TRUE;
+    err = CreateUnicastIpAddressEntry(&row);
+    Sleep(200);
+    return err;
+}
+
 static SOCKADDR_INET ms_loopback(int af, USHORT port)
 {
     SOCKADDR_INET a;
@@ -1497,8 +1525,9 @@ static void ms_drain(SOCKET s)
         ;
 }
 
-// a keepalive carrying this peer id, sent from the given server port
-static bool ms_wait_keepalive(SOCKET s, USHORT fromPort, int timeoutMs, ULONG wireId = MS_PEER_ID)
+// a keepalive carrying this peer id, sent from the given server port; where from in *fromOut
+static bool ms_wait_keepalive(SOCKET s, USHORT fromPort, int timeoutMs, ULONG wireId = MS_PEER_ID,
+                              SOCKADDR_INET* fromOut = NULL)
 {
     ULONGLONG deadline = GetTickCount64() + timeoutMs;
     while (GetTickCount64() < deadline) {
@@ -1509,8 +1538,11 @@ static bool ms_wait_keepalive(SOCKET s, USHORT fromPort, int timeoutMs, ULONG wi
             continue;
         ULONG word = ntohl(*(ULONG*)buf);
         if ((word >> 24) >> OVPN_OPCODE_SHIFT == OVPN_OP_DATA_V2 &&
-            (word & OVPN_PEER_ID_MASK) == wireId && ms_port(&from) == fromPort)
+            (word & OVPN_PEER_ID_MASK) == wireId && ms_port(&from) == fromPort) {
+            if (fromOut)
+                *fromOut = from;
             return true;
+        }
     }
     return false;
 }
@@ -2068,6 +2100,65 @@ static int run_multisocket(HANDLE h, USHORT port)
     // a START that fails gives its id straight back
     ms_check(start(port) == -1, "MP_START_VPN_V3 on socket 0's port fails");
     ms_check(start(0) == 2, "and id 2, which it took for that attempt, is the next one handed out");
+
+    // --- replies leave from the address the peer sent to
+    memset(&sv, 0, sizeof(sv));
+    fill_sockaddr((SOCKADDR_IN*)&sv.ListenAddress, INADDR_ANY, 0);
+    sv.Proto = OVPN_PROTO_UDP;
+    memset(&out, 0, sizeof(out));
+    out.SocketId = -1;
+    err = stop(2);
+    if (!err)
+        err = call(h, OVPN_IOCTL_MP_START_VPN_V3, &sv, sizeof(sv), &out, sizeof(out));
+    USHORT anyPort = ntohs(out.ListenAddress.Addr4.sin_port);
+    ms_check(!err && out.SocketId == 2, "socket 2 is restarted on 0.0.0.0");
+
+    // a peer on it, and one on dual-stack socket 3; data to 127.0.0.x moves where they hear from
+    DWORD lbErr = ms_loopback_addr(0x7F000002, true);
+    ms_check(!lbErr || lbErr == ERROR_OBJECT_ALREADY_EXISTS, "127.0.0.2 is put on the loopback interface");
+    SOCKADDR_INET a8, a9, k;
+    SOCKET c8 = ms_client(AF_INET, &a8), c9 = ms_client(AF_INET, &a9);
+    struct { int id; SOCKET s; SOCKADDR_INET* a; int sock; USHORT port; } lp[] = {
+        { 8, c8, &a8, 2, anyPort },
+        { 9, c9, &a9, 3, ntohs(bound3.sin6_port) },
+    };
+    for (auto& p : lp) {
+        np.V1.PeerId = p.id;
+        np.RxId = np.TxId = p.id;
+        np.SocketId = p.sock;
+        memset(&np.V1.Local, 0, sizeof(np.V1.Local));
+        memset(&np.V1.Remote, 0, sizeof(np.V1.Remote));
+        np.V1.Local.Addr4.sin_family = AF_INET;
+        np.V1.Remote.Addr4 = p.a->Ipv4;
+        np.V1.VpnAddr4.S_un.S_addr = htonl(0x0A580010 + p.id);
+        cd.V1.PeerId = p.id;
+        OVPN_MP_SET_PEER spl = { p.id, 1, 10, -1 };
+        err = call(h, OVPN_IOCTL_MP_NEW_PEER_V3, &np, sizeof(np), NULL, 0);
+        if (!err)
+            err = call(h, OVPN_IOCTL_NEW_KEY_V2, &cd, sizeof(cd), NULL, 0);
+        if (!err)
+            err = call(h, OVPN_IOCTL_MP_SET_PEER, &spl, sizeof(spl), NULL, 0);
+        char what[128];
+        sprintf_s(what, "peer %d on socket %d gets keepalives from 127.0.0.1 before it sends anything", p.id, p.sock);
+        ms_check(!err && ms_wait_keepalive(p.s, p.port, 3000, p.id, &k) && ms_ip4(&k) == 0x7F000001, what);
+
+        pid = 1;
+        ULONG dst[] = { 0x7F000002, 0x7F000001 };
+        for (ULONG d : dst) {
+            SOCKADDR_INET to = ms_loopback(AF_INET, p.port);
+            to.Ipv4.sin_addr.s_addr = htonl(d);
+            n = ms_data_packet(key, pid++, pkt, p.id);
+            sendto(p.s, (char*)pkt, n, 0, (SOCKADDR*)&to, ms_len(&to));
+            Sleep(200);
+            ms_drain(p.s);
+            sprintf_s(what, "after data to 127.0.0.%lu its keepalives come from there", d & 0xFF);
+            ms_check(ms_wait_keepalive(p.s, p.port, 3000, p.id, &k) && ms_ip4(&k) == d, what);
+        }
+    }
+    closesocket(c8);
+    closesocket(c9);
+    if (!lbErr)
+        ms_loopback_addr(0x7F000002, false);
 
     closesocket(c4);
     closesocket(c6);

@@ -182,7 +182,8 @@ OvpnSocketAny(_In_ OVPN_DEVICE* device);
 
 _Must_inspect_result_
 NTSTATUS
-OvpnSocketSend(_In_ OvpnSocket* sock, _In_ OVPN_TX_BUFFER* buffer, _In_opt_ SOCKADDR* sa);
+OvpnSocketSend(_In_ OvpnSocket* sock, _In_ OVPN_TX_BUFFER* buffer, _In_opt_ SOCKADDR* sa,
+    _In_opt_ const OVPN_LOCAL_ADDR* local = NULL);
 
 // TCP data: sends a chain of encrypted buffers, linked by WskBufList.Next, as one stream write
 VOID

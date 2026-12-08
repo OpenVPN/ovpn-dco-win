@@ -1273,6 +1273,27 @@ done:
     return status;
 }
 
+_Use_decl_annotations_
+VOID
+OvpnPeerSetLocal(OvpnPeerContext* peer, const OVPN_LOCAL_ADDR* local)
+{
+    // read without the lock: it rarely changes, and a torn read only costs a write
+    if (RtlEqualMemory(&peer->Local, local, sizeof(*local))) {
+        return;
+    }
+
+    ExAcquireSpinLockExclusiveAtDpcLevel(&peer->TxLock);
+    peer->Local = *local;
+    ExReleaseSpinLockExclusiveFromDpcLevel(&peer->TxLock);
+
+    if (local->Family == AF_INET)
+        LOG_INFO("Peer local address", TraceLoggingValue(peer->PeerId, "peer-id"),
+            TraceLoggingIPv4Address(local->IPv4.S_un.S_addr, "local"), TraceLoggingValue(local->IfIndex, "if"));
+    else
+        LOG_INFO("Peer local address", TraceLoggingValue(peer->PeerId, "peer-id"),
+            TraceLoggingIPv6Address(&local->IPv6, "local"), TraceLoggingValue(local->IfIndex, "if"));
+}
+
 NTSTATUS
 OvpnPeerHandleFloat(OVPN_DEVICE* device, OvpnPeerContext *peer, PSOCKADDR sa, BOOLEAN dpc)
 {

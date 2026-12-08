@@ -242,6 +242,7 @@ struct OVPN_TX_BATCH
     OVPN_TX_BUFFER* Head;
     OVPN_TX_BUFFER* Tail;
     SOCKADDR_STORAGE Sockaddr;
+    OVPN_LOCAL_ADDR Local;
 };
 
 // Send what is chained, if anything.
@@ -258,7 +259,7 @@ OvpnTxBatchFlush(_Inout_ OVPN_TX_BATCH* batch)
     }
     else {
         // this will use WskSendMessages to send the buffer list we constructed before
-        LOG_IF_NOT_NT_SUCCESS(OvpnSocketSend(batch->Sock, batch->Head, (SOCKADDR*)&batch->Sockaddr));
+        LOG_IF_NOT_NT_SUCCESS(OvpnSocketSend(batch->Sock, batch->Head, (SOCKADDR*)&batch->Sockaddr, &batch->Local));
     }
 
     batch->Head = NULL;
@@ -305,7 +306,8 @@ OvpnTxBatchEnd(_Inout_ OVPN_TX_BATCH* batch)
 _Must_inspect_result_
 static
 NTSTATUS
-OvpnTxSubmit(_Inout_ OVPN_TX_BATCH* batch, _In_ OVPN_TX_BUFFER* buffer, _In_ const OVPN_REMOTE_ADDR& remoteAddr)
+OvpnTxSubmit(_Inout_ OVPN_TX_BATCH* batch, _In_ OVPN_TX_BUFFER* buffer, _In_ const OVPN_REMOTE_ADDR& remoteAddr,
+    _In_ const OVPN_LOCAL_ADDR& local)
 {
     // TCP: chain the buffers too, and send up to OVPN_TX_TCP_BATCH_MAX as one stream write. The
     // head keeps the chain's length in WskBufList.Buffer.Length: only the UDP path reads that field,
@@ -346,6 +348,7 @@ OvpnTxSubmit(_Inout_ OVPN_TX_BATCH* batch, _In_ OVPN_TX_BUFFER* buffer, _In_ con
     if (batch->Head == NULL) {
         batch->Head = buffer;
         OvpnSocketCopyRemoteToSockaddr(remoteAddr, &batch->Sockaddr);
+        batch->Local = local;
     }
     else {
         batch->Tail->WskBufList.Next = &buffer->WskBufList;
@@ -371,6 +374,7 @@ OvpnTxEncryptAndSend(_In_ POVPN_DEVICE device, _Inout_ OVPN_TX_BATCH* batch, _In
 
     KIRQL irql = ExAcquireSpinLockShared(&peer->TxLock);
     auto remoteAddr = peer->TransportAddrs.Remote;
+    OVPN_LOCAL_ADDR local = peer->Local;
     NTSTATUS status = OvpnTxEncryptLocked(peer, buffer);
     ExReleaseSpinLockShared(&peer->TxLock, irql);
 
@@ -396,7 +400,7 @@ OvpnTxEncryptAndSend(_In_ POVPN_DEVICE device, _Inout_ OVPN_TX_BATCH* batch, _In
 
     InterlockedExchangeAddNoFence64(&peer->LinkTxBytes, buffer->Len);
 
-    status = OvpnTxSubmit(batch, buffer, remoteAddr);
+    status = OvpnTxSubmit(batch, buffer, remoteAddr, local);
 
     OvpnTimerResetXmit(peer->Timer);
 

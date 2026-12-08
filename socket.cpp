@@ -234,7 +234,8 @@ OvpnSocketControlPacketReceived(_In_ OvpnSocket* sock, _In_reads_(len) PUCHAR bu
 }
 
 static
-VOID OvpnSocketDataPacketReceived(_In_ OvpnSocket* sock, UINT32 peerId, _In_reads_(len) PUCHAR cipherTextBuf, SIZE_T len, BOOLEAN dpc, _In_opt_ PSOCKADDR remoteAddr)
+VOID OvpnSocketDataPacketReceived(_In_ OvpnSocket* sock, UINT32 peerId, _In_reads_(len) PUCHAR cipherTextBuf, SIZE_T len, BOOLEAN dpc,
+    _In_opt_ PSOCKADDR remoteAddr, _In_opt_ const OVPN_LOCAL_ADDR* local)
 {
     POVPN_DEVICE device = sock->Device;
 
@@ -287,6 +288,11 @@ VOID OvpnSocketDataPacketReceived(_In_ OvpnSocket* sock, UINT32 peerId, _In_read
         else if (remoteAddr->sa_family == AF_INET6) {
             RtlCopyMemory(&buffer->Remote, remoteAddr, sizeof(SOCKADDR_IN6));
         }
+    }
+
+    buffer->Local.Family = AF_UNSPEC;
+    if (local != NULL) {
+        buffer->Local = *local;
     }
 
     if (!OvpnRxWorkersSubmit(&device->RxWorkers, buffer)) {
@@ -383,6 +389,11 @@ OvpnSocketDataPacketDeliver(OVPN_DEVICE* device, OVPN_RX_BUFFER* buffer)
         }
     }
 
+    // answer from the address it came to
+    if (buffer->Local.Family != AF_UNSPEC) {
+        OvpnPeerSetLocal(peer, &buffer->Local);
+    }
+
     // ping packet?
     if (OvpnTimerIsKeepaliveMessage(buffer->Data, buffer->Len)) {
         LOG_INFO("Ping received", TraceLoggingValue(peer->PeerId, "peer-id"));
@@ -440,7 +451,8 @@ OvpnSocketDataPacketDeliver(OVPN_DEVICE* device, OVPN_RX_BUFFER* buffer)
 }
 
 VOID
-OvpnSocketProcessIncomingPacket(_In_ OvpnSocket* sock, _In_reads_(packetLength) PUCHAR buf, SIZE_T packetLength, BOOLEAN irqlDispatch, _In_opt_ PSOCKADDR remoteAddr)
+OvpnSocketProcessIncomingPacket(_In_ OvpnSocket* sock, _In_reads_(packetLength) PUCHAR buf, SIZE_T packetLength, BOOLEAN irqlDispatch,
+    _In_opt_ PSOCKADDR remoteAddr, _In_opt_ const OVPN_LOCAL_ADDR* local)
 {
     if (packetLength < OVPN_DATA_V2_LEN) {
         LOG_ERROR("Packet too short", TraceLoggingValue(packetLength, "len"));
@@ -450,7 +462,7 @@ OvpnSocketProcessIncomingPacket(_In_ OvpnSocket* sock, _In_reads_(packetLength) 
     UCHAR op = RtlUlongByteSwap(*(ULONG*)(buf)) >> 24;
     if (OvpnCryptoOpcodeExtract(op) == OVPN_OP_DATA_V2) {
         UINT32 peerId = RtlUlongByteSwap(*(ULONG*)(buf)) & OVPN_PEER_ID_MASK;
-        OvpnSocketDataPacketReceived(sock, peerId, buf, packetLength, irqlDispatch, remoteAddr);
+        OvpnSocketDataPacketReceived(sock, peerId, buf, packetLength, irqlDispatch, remoteAddr, local);
     }
     else {
         OvpnSocketControlPacketReceived(sock, buf, packetLength, remoteAddr);
@@ -466,6 +478,33 @@ OvpnSocketNoteNicCpu(_In_ POVPN_DEVICE device)
     LONG const plus1 = (LONG)KeGetCurrentProcessorNumberEx(NULL) + 1;
     if (ReadNoFence(&device->NicRxCpuPlus1) != plus1) {
         WriteNoFence(&device->NicRxCpuPlus1, plus1);
+    }
+}
+
+// The address a datagram was sent to, from its IP_PKTINFO or IPV6_PKTINFO; AF_UNSPEC if neither.
+static
+VOID
+OvpnSocketLocalFromControl(_In_ const WSK_DATAGRAM_INDICATION* di, _Out_ OVPN_LOCAL_ADDR* local)
+{
+    RtlZeroMemory(local, sizeof(*local));
+    WSAMSG msg = {};
+    msg.Control.buf = (CHAR*)di->ControlInfo;
+    msg.Control.len = (di->ControlInfo != NULL) ? di->ControlInfoLength : 0;
+    for (PCMSGHDR c = WSA_CMSG_FIRSTHDR(&msg); c != NULL; c = WSA_CMSG_NXTHDR(&msg, c)) {
+        if ((c->cmsg_level == IPPROTO_IP) && (c->cmsg_type == IP_PKTINFO)) {
+            const IN_PKTINFO* pi = (const IN_PKTINFO*)WSA_CMSG_DATA(c);
+            local->Family = AF_INET;
+            local->IPv4 = pi->ipi_addr;
+            local->IfIndex = pi->ipi_ifindex;
+            return;
+        }
+        if ((c->cmsg_level == IPPROTO_IPV6) && (c->cmsg_type == IPV6_PKTINFO)) {
+            const IN6_PKTINFO* pi = (const IN6_PKTINFO*)WSA_CMSG_DATA(c);
+            local->Family = AF_INET6;
+            local->IPv6 = pi->ipi6_addr;
+            local->IfIndex = pi->ipi6_ifindex;
+            return;
+        }
     }
 }
 
@@ -557,9 +596,13 @@ OvpnSocketUdpReceiveFromEvent(_In_ PVOID socketContext, ULONG flags, _In_opt_ PW
             buf = packetBuf;
         }
 
+        OVPN_LOCAL_ADDR local;
+        if (sock->MultiSocket) {
+            OvpnSocketLocalFromControl(dataIndication, &local);
+        }
         OvpnSocketProcessIncomingPacket(sock, buf, length,
             flags & WSK_FLAG_AT_DISPATCH_LEVEL,
-            dataIndication->RemoteAddress);
+            dataIndication->RemoteAddress, sock->MultiSocket ? &local : NULL);
 
         if (scratch != NULL) {
             OvpnRxBufferPoolPut(scratch);
@@ -657,7 +700,7 @@ OvpnSocketTcpReceiveEvent(_In_opt_ PVOID socketContext, _In_ ULONG flags, _In_op
                             buf = tcpState->PacketBuf;
                         }
 
-                        OvpnSocketProcessIncomingPacket(sock, buf, tcpState->PacketLength, flags & WSK_FLAG_AT_DISPATCH_LEVEL, NULL);
+                        OvpnSocketProcessIncomingPacket(sock, buf, tcpState->PacketLength, flags & WSK_FLAG_AT_DISPATCH_LEVEL, NULL, NULL);
 
                         mdlDataLen -= bytesRemained;
                         dataIndicationLen -= bytesRemained;
@@ -774,6 +817,20 @@ OvpnSocketInit(WSK_PROVIDER_NPI* wskProviderNpi, WSK_REGISTRATION* wskRegistrati
             LOG_IF_NOT_NT_SUCCESS(status = OvpnSocketSyncOp("IPV6_V6ONLY", [basicDispatch, socket](PIRP irp) {
                 ULONG ipv6Only = 0;
                 return basicDispatch->WskControlSocket(*socket, WskSetOption, IPV6_V6ONLY, IPPROTO_IPV6, sizeof(ipv6Only), &ipv6Only, 0, NULL, NULL, irp);
+                }, [](PIRP) {}));
+        }
+
+        // a multi-socket server answers from the address each peer sent to
+        if (sock->MultiSocket && ((addressFamily == AF_INET) || !ipv6only)) {
+            GOTO_IF_NOT_NT_SUCCESS(error, status, OvpnSocketSyncOp("IP_PKTINFO", [basicDispatch, socket](PIRP irp) {
+                ULONG on = 1;
+                return basicDispatch->WskControlSocket(*socket, WskSetOption, IP_PKTINFO, IPPROTO_IP, sizeof(on), &on, 0, NULL, NULL, irp);
+                }, [](PIRP) {}));
+        }
+        if (sock->MultiSocket && (addressFamily == AF_INET6)) {
+            GOTO_IF_NOT_NT_SUCCESS(error, status, OvpnSocketSyncOp("IPV6_PKTINFO", [basicDispatch, socket](PIRP irp) {
+                ULONG on = 1;
+                return basicDispatch->WskControlSocket(*socket, WskSetOption, IPV6_PKTINFO, IPPROTO_IPV6, sizeof(on), &on, 0, NULL, NULL, irp);
                 }, [](PIRP) {}));
         }
 
@@ -1536,9 +1593,40 @@ OvpnSocketSendTcpBatch(OvpnSocket* ovpnSocket, OVPN_TX_BUFFER* head)
     LOG_IF_NOT_NT_SUCCESS(connectionDispatch->WskSend(ovpnSocket->Socket, &wskBuf, WSK_FLAG_NODELAY, irp));
 }
 
+// The control information that sends a datagram from this address, written into the buffer;
+// its length, 0 for the OS's choice.
+static
+ULONG
+OvpnSocketLocalToControl(_In_opt_ const OVPN_LOCAL_ADDR* local, _Out_writes_bytes_(OVPN_SEND_CONTROL_MAX) UCHAR* ctl)
+{
+    PCMSGHDR c = (PCMSGHDR)ctl;
+
+    if ((local != NULL) && (local->Family == AF_INET)) {
+        c->cmsg_len = WSA_CMSG_LEN(sizeof(IN_PKTINFO));
+        c->cmsg_level = IPPROTO_IP;
+        c->cmsg_type = IP_PKTINFO;
+        IN_PKTINFO* pi = (IN_PKTINFO*)WSA_CMSG_DATA(c);
+        pi->ipi_addr = local->IPv4;
+        pi->ipi_ifindex = local->IfIndex;
+        return WSA_CMSG_SPACE(sizeof(IN_PKTINFO));
+    }
+
+    if ((local != NULL) && (local->Family == AF_INET6)) {
+        c->cmsg_len = WSA_CMSG_LEN(sizeof(IN6_PKTINFO));
+        c->cmsg_level = IPPROTO_IPV6;
+        c->cmsg_type = IPV6_PKTINFO;
+        IN6_PKTINFO* pi = (IN6_PKTINFO*)WSA_CMSG_DATA(c);
+        pi->ipi6_addr = local->IPv6;
+        pi->ipi6_ifindex = local->IfIndex;
+        return WSA_CMSG_SPACE(sizeof(IN6_PKTINFO));
+    }
+
+    return 0;
+}
+
 _Use_decl_annotations_
 NTSTATUS
-OvpnSocketSend(OvpnSocket* ovpnSocket, OVPN_TX_BUFFER* buffer, SOCKADDR* sa) {
+OvpnSocketSend(OvpnSocket* ovpnSocket, OVPN_TX_BUFFER* buffer, SOCKADDR* sa, const OVPN_LOCAL_ADDR* local) {
     OVPN_DEVICE* device = (OVPN_DEVICE*)OvpnTxBufferPoolGetContext(buffer->Pool);
 
     PWSK_SOCKET socket = ovpnSocket->Socket;
@@ -1576,13 +1664,17 @@ OvpnSocketSend(OvpnSocket* ovpnSocket, OVPN_TX_BUFFER* buffer, SOCKADDR* sa) {
         PWSK_PROVIDER_CONNECTION_DISPATCH connectionDispatch = (PWSK_PROVIDER_CONNECTION_DISPATCH)socket->Dispatch;
         LOG_IF_NOT_NT_SUCCESS(status = connectionDispatch->WskSend(socket, &wskBuf, WSK_FLAG_NODELAY, irp));
     }
-    else if (buffer->WskBufList.Buffer.Length != 0) {
+    else {
+        ULONG ctlLen = OvpnSocketLocalToControl(local, buffer->SendControl);
+        PCMSGHDR ctl = (ctlLen != 0) ? (PCMSGHDR)buffer->SendControl : NULL;
         PWSK_PROVIDER_DATAGRAM_DISPATCH datagramDispatch = (PWSK_PROVIDER_DATAGRAM_DISPATCH)socket->Dispatch;
-        LOG_IF_NOT_NT_SUCCESS(status = datagramDispatch->WskSendMessages(socket, &buffer->WskBufList, 0, sa, 0, NULL, irp));
-    } else {
-        WSK_BUF wskBuf{ buffer->Mdl, FIELD_OFFSET(OVPN_TX_BUFFER, Head) + (ULONG)(buffer->Data - buffer->Head), buffer->Len };
-        PWSK_PROVIDER_DATAGRAM_DISPATCH datagramDispatch = (PWSK_PROVIDER_DATAGRAM_DISPATCH)socket->Dispatch;
-        LOG_IF_NOT_NT_SUCCESS(status = datagramDispatch->WskSendTo(socket, &wskBuf, 0, sa, 0, NULL, irp));
+
+        if (buffer->WskBufList.Buffer.Length != 0) {
+            LOG_IF_NOT_NT_SUCCESS(status = datagramDispatch->WskSendMessages(socket, &buffer->WskBufList, 0, sa, ctlLen, ctl, irp));
+        } else {
+            WSK_BUF wskBuf{ buffer->Mdl, FIELD_OFFSET(OVPN_TX_BUFFER, Head) + (ULONG)(buffer->Data - buffer->Head), buffer->Len };
+            LOG_IF_NOT_NT_SUCCESS(status = datagramDispatch->WskSendTo(socket, &wskBuf, 0, sa, ctlLen, ctl, irp));
+        }
     }
 
     return status;

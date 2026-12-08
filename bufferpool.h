@@ -38,6 +38,20 @@ DECLARE_HANDLE(OVPN_RX_BUFFER_POOL);
 
 DECLARE_HANDLE(OVPN_BUFFER_QUEUE);
 
+// A local address to send from, as IP_PKTINFO/IPV6_PKTINFO carry it. AF_UNSPEC: the OS picks.
+struct OVPN_LOCAL_ADDR
+{
+    ADDRESS_FAMILY Family;
+    ULONG IfIndex;
+    union {
+        IN_ADDR IPv4;
+        IN6_ADDR IPv6;
+    };
+};
+
+// room for one IN6_PKTINFO, the larger of the two
+#define OVPN_SEND_CONTROL_MAX WSA_CMSG_SPACE(sizeof(IN6_PKTINFO))
+
 struct OVPN_TX_BUFFER
 {
     WSK_BUF_LIST WskBufList;
@@ -74,6 +88,9 @@ struct OVPN_TX_BUFFER
     // set only when a write request is parked waiting for this send, which is TCP only
     WDFQUEUE IoQueue;
 
+    // the source address of a send, which WSK reads until it completes
+    DECLSPEC_ALIGN(8) UCHAR SendControl[OVPN_SEND_CONTROL_MAX];
+
 #pragma warning(suppress:4200) //nonstandard extension used: zero-sized array in struct/union
     UCHAR Head[];
 };
@@ -102,6 +119,9 @@ struct OVPN_RX_BUFFER
     NTSTATUS DecryptStatus;
     volatile LONG Decrypted;
     SOCKADDR_INET Remote;
+
+    // the address it was sent to, on a multi-socket server's socket (else AF_UNSPEC)
+    OVPN_LOCAL_ADDR Local;
 
     #pragma warning(suppress:4200) //nonstandard extension used: zero-sized array in struct/union
     UCHAR Head[];
