@@ -1567,7 +1567,7 @@ static int ms_ctrl_read(HANDLE h, OVPN_MP_CONTROL_HDR_V3* hdr, UCHAR* payload, i
 }
 
 static DWORD ms_ctrl_write(HANDLE h, const SOCKADDR_INET* to, USHORT socketId, USHORT reserved,
-                           const UCHAR* payload, int n)
+                           const UCHAR* payload, int n, const SOCKADDR_INET* local = NULL)
 {
     UCHAR buf[2048];
     OVPN_MP_CONTROL_HDR_V3 hdr;
@@ -1575,6 +1575,8 @@ static DWORD ms_ctrl_write(HANDLE h, const SOCKADDR_INET* to, USHORT socketId, U
     hdr.Remote = *to;
     hdr.SocketId = socketId;
     hdr.Reserved = reserved;
+    if (local)
+        hdr.Local = *local;
     memcpy(buf, &hdr, sizeof(hdr));
     memcpy(buf + sizeof(hdr), payload, n);
     return rw_dev(h, buf, (DWORD)(sizeof(hdr) + n), true, NULL);
@@ -2173,6 +2175,54 @@ static int run_multisocket(HANDLE h, USHORT port)
              ms_ip4(&k) == 0x7F000001, "peer 11, added with local 127.0.0.3, which the host lacks, gets them from 127.0.0.1");
     closesocket(c10);
     closesocket(c11);
+
+    // the control header carries the address a packet came to, and the one to send from
+    struct { const char* what; USHORT sockId; SOCKADDR_INET to; ULONG expect; } rd[] = {
+        { "on 0.0.0.0 socket 2, sent to 127.0.0.2", 2, ms_loopback(AF_INET, anyPort), 0x7F000002 },
+        { "on dual-stack socket 3, sent to 127.0.0.2", 3, ms_loopback(AF_INET, ntohs(bound3.sin6_port)), 0x7F000002 },
+        { "on 127.0.0.1 socket 0", 0, srv4, 0x7F000001 },
+    };
+    for (auto& r : rd) {
+        if (r.expect != 0x7F000001)
+            r.to.Ipv4.sin_addr.s_addr = htonl(r.expect);
+        ctrl[1] = 10;
+        sendto(c4, (char*)ctrl, sizeof(ctrl), 0, (SOCKADDR*)&r.to, ms_len(&r.to));
+        n = ms_ctrl_read(h, &hdr, payload, sizeof(payload));
+        char what[128];
+        sprintf_s(what, "a control packet %s is read with Local %lu.0.0.%lu", r.what, r.expect >> 24, r.expect & 0xFF);
+        ms_check(n == sizeof(ctrl) && hdr.SocketId == r.sockId && ms_ip4(&hdr.Local) == r.expect, what);
+    }
+    ctrl[1] = 11;
+    sendto(c6, (char*)ctrl, sizeof(ctrl), 0, (SOCKADDR*)&srv6, ms_len(&srv6));
+    n = ms_ctrl_read(h, &hdr, payload, sizeof(payload));
+    ms_check(n == sizeof(ctrl) && hdr.SocketId == 1 && hdr.Local.si_family == AF_INET6 &&
+             !memcmp(&hdr.Local.Ipv6.sin6_addr, &srv6.Ipv6.sin6_addr, sizeof(IN6_ADDR)),
+             "a control packet on [::1] socket 1 is read with Local ::1");
+
+    SOCKADDR_INET from2 = ms_loopback(AF_INET, 0);
+    from2.Ipv4.sin_addr.s_addr = htonl(0x7F000002);
+    // c4 also hears peer 6's keepalives: wait for the control packet itself
+    auto recvCtrl = [&](UCHAR tag) {
+        ULONGLONG deadline = GetTickCount64() + 2000;
+        while (GetTickCount64() < deadline) {
+            int got = ms_recv(c4, buf, sizeof(buf), 250, &from);
+            if (got == sizeof(ctrl) && (UCHAR)buf[1] == tag)
+                return true;
+        }
+        return false;
+    };
+    ctrl[1] = 12;
+    err = ms_ctrl_write(h, &a4, 2, 0, ctrl, sizeof(ctrl), &from2);
+    ms_check(!err && recvCtrl(12) && ms_ip4(&from) == 0x7F000002 && ms_port(&from) == anyPort,
+             "a control write with Local 127.0.0.2 is sent from there");
+    ctrl[1] = 13;
+    err = ms_ctrl_write(h, &a4, 2, 0, ctrl, sizeof(ctrl));
+    ms_check(!err && recvCtrl(13) && ms_ip4(&from) == 0x7F000001,
+             "one with no Local is sent from the OS's choice, 127.0.0.1");
+    SOCKADDR_INET bad;
+    memset(&bad, 0, sizeof(bad));
+    bad.si_family = AF_UNIX;
+    ms_check(ms_ctrl_write(h, &a4, 2, 0, ctrl, sizeof(ctrl), &bad) != 0, "one with a Local of another family is refused");
     if (!lbErr)
         ms_loopback_addr(0x7F000002, false);
 

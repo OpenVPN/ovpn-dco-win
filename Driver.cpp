@@ -265,6 +265,10 @@ OvpnEvtIoWrite(WDFQUEUE queue, WDFREQUEST request, size_t length)
     // an IPv4 remote as a dual-stack socket takes it
     SOCKADDR_IN6 mapped;
 
+    // the address to send from, for a multi-socket server's caller that names one
+    OVPN_LOCAL_ADDR local;
+    RtlZeroMemory(&local, sizeof(local));
+
     if (multiSocket) {
         if (bufLen <= sizeof(OVPN_MP_CONTROL_HDR_V3)) {
             status = STATUS_INVALID_MESSAGE;
@@ -284,6 +288,13 @@ OvpnEvtIoWrite(WDFQUEUE queue, WDFREQUEST request, size_t length)
             status = STATUS_INVALID_PARAMETER;
             goto error;
         }
+
+        if ((hdr->Local.si_family != AF_UNSPEC) && (hdr->Local.si_family != AF_INET) && (hdr->Local.si_family != AF_INET6)) {
+            LOG_ERROR("Invalid local address family", TraceLoggingValue(hdr->Local.si_family, "AF"));
+            status = STATUS_INVALID_ADDRESS;
+            goto error;
+        }
+        OvpnLocalAddrFromSockaddr((const SOCKADDR*)&hdr->Local, &local);
 
         socket = OvpnSocketGetById(device, hdr->SocketId);
         if (socket == NULL) {
@@ -364,7 +375,7 @@ OvpnEvtIoWrite(WDFQUEUE queue, WDFREQUEST request, size_t length)
         txBuf->IoQueue = device->PendingWritesQueue;
         GOTO_IF_NOT_NT_SUCCESS(error, status, WdfRequestForwardToIoQueue(request, device->PendingWritesQueue));
 
-        LOG_IF_NOT_NT_SUCCESS(status = OvpnSocketSend(socket, txBuf, sa));
+        LOG_IF_NOT_NT_SUCCESS(status = OvpnSocketSend(socket, txBuf, sa, &local));
         goto done_not_complete;
     }
 
@@ -385,7 +396,7 @@ OvpnEvtIoWrite(WDFQUEUE queue, WDFREQUEST request, size_t length)
     InterlockedIncrement(&device->TxControlInFlight);
 
     NTSTATUS sendStatus;
-    LOG_IF_NOT_NT_SUCCESS(sendStatus = OvpnSocketSend(socket, txBuf, sa));
+    LOG_IF_NOT_NT_SUCCESS(sendStatus = OvpnSocketSend(socket, txBuf, sa, &local));
     txBuf = NULL; // the send owns it now
 
     if (park) {

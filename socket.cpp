@@ -118,7 +118,8 @@ done:
 
 static
 VOID
-OvpnSocketControlPacketReceived(_In_ OvpnSocket* sock, _In_reads_(len) PUCHAR buf, SIZE_T len, _In_opt_ PSOCKADDR remote)
+OvpnSocketControlPacketReceived(_In_ OvpnSocket* sock, _In_reads_(len) PUCHAR buf, SIZE_T len, _In_opt_ PSOCKADDR remote,
+    _In_opt_ const OVPN_LOCAL_ADDR* local)
 {
     POVPN_DEVICE device = sock->Device;
     SIZE_T hdrLen = 0, totalLen = len;
@@ -147,6 +148,15 @@ OvpnSocketControlPacketReceived(_In_ OvpnSocket* sock, _In_reads_(len) PUCHAR bu
             RtlZeroMemory(&hdrV3, sizeof(hdrV3));
             RtlCopyMemory(&hdrV3.Remote, remote, hdrLen);
             hdrV3.SocketId = sock->Id;
+            if ((local != NULL) && (local->Family == AF_INET)) {
+                hdrV3.Local.Ipv4.sin_family = AF_INET;
+                hdrV3.Local.Ipv4.sin_addr = local->IPv4;
+            }
+            else if ((local != NULL) && (local->Family == AF_INET6)) {
+                hdrV3.Local.Ipv6.sin6_family = AF_INET6;
+                hdrV3.Local.Ipv6.sin6_addr = local->IPv6;
+                hdrV3.Local.Ipv6.sin6_scope_id = local->IfIndex;
+            }
             hdr = &hdrV3;
             hdrLen = sizeof(hdrV3);
         }
@@ -465,7 +475,7 @@ OvpnSocketProcessIncomingPacket(_In_ OvpnSocket* sock, _In_reads_(packetLength) 
         OvpnSocketDataPacketReceived(sock, peerId, buf, packetLength, irqlDispatch, remoteAddr, local);
     }
     else {
-        OvpnSocketControlPacketReceived(sock, buf, packetLength, remoteAddr);
+        OvpnSocketControlPacketReceived(sock, buf, packetLength, remoteAddr, local);
     }
 }
 

@@ -198,6 +198,8 @@ typedef struct _OVPN_MP_CONTROL_HDR_V3 {
     SOCKADDR_INET Remote;
     USHORT SocketId;    // read: the socket it arrived on; write: the socket to send from
     USHORT Reserved;    // 0
+    SOCKADDR_INET Local; // read: the address it arrived at; write: the address to send from,
+                         // AF_UNSPEC or a wildcard for the OS's choice. Ports are not used.
 } OVPN_MP_CONTROL_HDR_V3, * POVPN_MP_CONTROL_HDR_V3;
 
 typedef enum {
