@@ -1789,32 +1789,25 @@ static int run_multisocket(HANDLE h, USHORT port)
     ms_drain(c6b);
     ms_check(ms_wait_keepalive(c6b, (USHORT)(port + 1), 3000), "keepalives follow it, still from socket 1");
 
-    // --- data on the other socket: delivered, no float. Delivery is what keeps the peer
-    // alive past its 4s timeout, since nothing else is sent to it meanwhile.
-    for (int i = 0; i < 12; i++) {
+    // --- peer ids are the socket's: data carrying peer 1's on socket 0 is for no one
+    LONG64 linkRx1 = ms_link_rx(h, MS_PEER_ID);
+    for (int i = 0; i < 4; i++) {
         n = ms_data_packet(key, pid++, pkt);
         sendto(c4, (char*)pkt, n, 0, (SOCKADDR*)&srv4, ms_len(&srv4));
-        Sleep(500);
     }
-    bool movedOrExpired = false;
-    while (ms_notify(h, &ev)) {
-        if (ev.PeerId == MS_PEER_ID && (ev.Cmd == OVPN_CMD_FLOAT_PEER || ev.Cmd == OVPN_CMD_DEL_PEER)) {
-            printf("    notify cmd %d reason %d\n", (int)ev.Cmd, (int)ev.DelPeerReason);
-            movedOrExpired = true;
-        }
-    }
-    ms_check(!movedOrExpired, "6s of data for peer 1 on socket 0: no float, and the peer does not expire");
+    Sleep(300);
+    ms_check(linkRx1 >= 0 && ms_link_rx(h, MS_PEER_ID) == linkRx1, "data carrying peer 1's id on socket 0 does not reach it");
     ms_check(ms_recv(c4, buf, sizeof(buf), 0, &from) < 0, "nothing is sent back to the socket 0 sender");
-    ms_drain(c6b);
-    ms_check(ms_wait_keepalive(c6b, (USHORT)(port + 1), 3000), "keepalives still go to the floated address from socket 1");
 
-    // and without that data it does expire, so the data above was what kept it alive
-    bool expired = false;
-    for (int i = 0; i < 4 && !expired; i++) {
-        if (ms_notify(h, &ev) && ev.Cmd == OVPN_CMD_DEL_PEER && ev.PeerId == MS_PEER_ID)
-            expired = ev.DelPeerReason == OVPN_DEL_PEER_REASON_EXPIRED;
+    // and with nothing reaching it, it expires where it is
+    bool expired = false, floated1 = false;
+    for (int i = 0; i < 6 && !expired; i++) {
+        if (!ms_notify(h, &ev) || ev.PeerId != MS_PEER_ID)
+            continue;
+        floated1 |= ev.Cmd == OVPN_CMD_FLOAT_PEER;
+        expired = ev.Cmd == OVPN_CMD_DEL_PEER && ev.DelPeerReason == OVPN_DEL_PEER_REASON_EXPIRED;
     }
-    ms_check(expired, "with that data stopped, peer 1 expires");
+    ms_check(expired && !floated1, "with nothing reaching it, peer 1 expires without floating");
 
     // --- peer ids on the wire apart from the handle: peer 4 receives 0x10 and sends 0x20
     np.V1.PeerId = 4;
@@ -1999,13 +1992,29 @@ static int run_multisocket(HANDLE h, USHORT port)
     ms_check(!floated6 && linkRx >= 0 && ms_link_rx(h, 6) > linkRx,
              "its data, arriving from ::ffff:127.0.0.1, reaches it without floating it");
 
-    // peers are found by remote address alone, so peer 2's, on another socket, is taken
+    // --- remote addresses and peer ids are the socket's: peer 2's, on socket 0, are free on 2
     np.V1.PeerId = 7;
     np.RxId = np.TxId = 7;
-    np.SocketId = 2;
+    np.SocketId = 0;
     np.V1.VpnAddr4.S_un.S_addr = htonl(0x0A580008);
     ms_check(call(h, OVPN_IOCTL_MP_NEW_PEER_V3, &np, sizeof(np), NULL, 0) == ERROR_OBJECT_ALREADY_EXISTS,
-             "a peer with peer 2's remote address is refused as already existing");
+             "a peer on socket 0 with peer 2's remote address is refused as already existing");
+    np.RxId = np.TxId = 2;
+    np.SocketId = 2;
+    ms_check(call(h, OVPN_IOCTL_MP_NEW_PEER_V3, &np, sizeof(np), NULL, 0) == 0,
+             "peer 7 on socket 2, with peer 2's remote address and RxId 2, is added");
+
+    // which of the two a packet carrying RxId 2 reaches is its socket's
+    auto reaches = [&](SOCKADDR* to, int toLen, int peerId) {
+        LONG64 before2 = ms_link_rx(h, 2), before7 = ms_link_rx(h, 7);
+        int len = ms_data_packet(key, pid++, pkt, 2);
+        sendto(c4, (char*)pkt, len, 0, to, toLen);
+        Sleep(300);
+        LONG64 got2 = ms_link_rx(h, 2) - before2, got7 = ms_link_rx(h, 7) - before7;
+        return before2 >= 0 && before7 >= 0 && (peerId == 2 ? (got2 > 0 && got7 == 0) : (got7 > 0 && got2 == 0));
+    };
+    ms_check(reaches((SOCKADDR*)&srv4, ms_len(&srv4), 2), "RxId 2 on socket 0 reaches peer 2 only");
+    ms_check(reaches((SOCKADDR*)&bound2, sizeof(bound2), 7), "RxId 2 on socket 2 reaches peer 7 only");
 
     ms_check(call(h, OVPN_IOCTL_MP_START_VPN_V3, &sv, sizeof(sv), &out, sizeof(out)) != 0,
              "one socket more than OVPN_MP_MAX_SOCKETS is refused");

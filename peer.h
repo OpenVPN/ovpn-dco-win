@@ -126,10 +126,10 @@ _Must_inspect_result_
 OvpnPeerContext*
 OvpnFindPeer(_In_ POVPN_DEVICE device, INT32 PeerId, BOOLEAN dpc);
 
-// the peer a received data packet is for, by the peer id it carries
+// the peer a data packet received on this socket is for, by the peer id it carries
 _Must_inspect_result_
 OvpnPeerContext*
-OvpnFindPeerByRxId(_In_ POVPN_DEVICE device, INT32 rxId, BOOLEAN dpc);
+OvpnFindPeerByRxId(_In_ POVPN_DEVICE device, _In_ const OvpnSocket* sock, INT32 rxId, BOOLEAN dpc);
 
 _Must_inspect_result_
 OvpnPeerContext*
@@ -141,7 +141,7 @@ OvpnFindPeerVPN6(_In_ POVPN_DEVICE device, _In_ IN6_ADDR addr, BOOLEAN dpc);
 
 _Must_inspect_result_
 OvpnPeerContext*
-OvpnFindPeerTransport(_In_ POVPN_DEVICE device, _In_ PSOCKADDR sa, BOOLEAN dpc);
+OvpnFindPeerTransport(_In_ POVPN_DEVICE device, _In_ const OvpnSocket* sock, _In_ PSOCKADDR sa, BOOLEAN dpc);
 
 VOID
 OvpnDeletePeerFromTable(POVPN_DEVICE device, RTL_GENERIC_TABLE* table, OvpnPeerContext* peer, char* tableName);

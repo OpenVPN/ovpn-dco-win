@@ -159,7 +159,7 @@ struct OVPN_DEVICE {
     _Guarded_by_(SpinLock)
     RTL_GENERIC_TABLE Peers;
 
-    // a server's peers by the peer id their packets carry
+    // a server's peers by their socket and the peer id their packets carry
     _Guarded_by_(SpinLock)
     RTL_GENERIC_TABLE PeersByRxId;
 
@@ -169,6 +169,7 @@ struct OVPN_DEVICE {
     _Guarded_by_(SpinLock)
     RTL_GENERIC_TABLE PeersByVpn6;
 
+    // a server's peers by their socket and remote address
     _Guarded_by_(SpinLock)
     RTL_GENERIC_TABLE PeersByTransport;
 

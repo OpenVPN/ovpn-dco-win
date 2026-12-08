@@ -240,7 +240,7 @@ VOID OvpnSocketDataPacketReceived(_In_ OvpnSocket* sock, UINT32 peerId, _In_read
 
     InterlockedExchangeAddNoFence64(&device->Stats.TransportBytesReceived, len);
 
-    OvpnPeerContext* peer = OvpnFindPeerByRxId(device, peerId, dpc);
+    OvpnPeerContext* peer = OvpnFindPeerByRxId(device, sock, peerId, dpc);
     if (peer == nullptr) {
         LOG_WARN("Peer not found", TraceLoggingValue(peerId, "peerId"));
         InterlockedIncrementNoFence(&device->Stats.LostInDataPackets);
@@ -280,8 +280,7 @@ VOID OvpnSocketDataPacketReceived(_In_ OvpnSocket* sock, UINT32 peerId, _In_read
     buffer->Peer = peer;
 
     buffer->Remote.si_family = AF_UNSPEC;
-    // a peer floats only within its own socket: it cannot answer from another one
-    if ((remoteAddr != nullptr) && (device->Mode == OVPN_MODE_MP) && (peer->Socket == sock)) {
+    if ((remoteAddr != nullptr) && (device->Mode == OVPN_MODE_MP)) {
         if (remoteAddr->sa_family == AF_INET) {
             RtlCopyMemory(&buffer->Remote, remoteAddr, sizeof(SOCKADDR_IN));
         }

@@ -197,6 +197,10 @@ OvpnPeerCompareByRxIdRoutine(RTL_GENERIC_TABLE* table, PVOID first, PVOID second
     OvpnPeerContext* peer1 = *(OvpnPeerContext**)first;
     OvpnPeerContext* peer2 = *(OvpnPeerContext**)second;
 
+    // peer ids are the socket's: two servers may hand out the same one
+    if (peer1->Socket != peer2->Socket)
+        return ((ULONG_PTR)peer1->Socket < (ULONG_PTR)peer2->Socket) ? GenericLessThan : GenericGreaterThan;
+
     if (peer1->RxId == peer2->RxId)
         return GenericEqual;
     else if (peer1->RxId < peer2->RxId)
@@ -246,6 +250,10 @@ OvpnPeerCompareByTransportRoutine(RTL_GENERIC_TABLE* table, PVOID first, PVOID s
 
     OvpnPeerContext* peer1 = *(OvpnPeerContext**)first;
     OvpnPeerContext* peer2 = *(OvpnPeerContext**)second;
+
+    // so are addresses: one remote may reach us on two sockets
+    if (peer1->Socket != peer2->Socket)
+        return ((ULONG_PTR)peer1->Socket < (ULONG_PTR)peer2->Socket) ? GenericLessThan : GenericGreaterThan;
 
     USHORT af1 = peer1->TransportAddrs.Remote.IPv4.sin_family;
     USHORT af2 = peer2->TransportAddrs.Remote.IPv4.sin_family;
@@ -390,7 +398,7 @@ OvpnFindPeer(POVPN_DEVICE device, INT32 PeerId, BOOLEAN dpc)
 
 _Use_decl_annotations_
 OvpnPeerContext*
-OvpnFindPeerByRxId(POVPN_DEVICE device, INT32 rxId, BOOLEAN dpc)
+OvpnFindPeerByRxId(POVPN_DEVICE device, const OvpnSocket* sock, INT32 rxId, BOOLEAN dpc)
 {
     // a client has the one peer, whatever id the packet carries
     if (device->Mode == OVPN_MODE_P2P) {
@@ -402,6 +410,7 @@ OvpnFindPeerByRxId(POVPN_DEVICE device, INT32 rxId, BOOLEAN dpc)
     KIRQL kirql = OvpnAcquireSpinLock(dpc, &device->SpinLock, FALSE);
 
     OvpnPeerContext p{};
+    p.Socket = const_cast<OvpnSocket*>(sock);
     p.RxId = rxId;
     auto* pp = &p;
     auto** ptr = (OvpnPeerContext**)RtlLookupElementGenericTable(&device->PeersByRxId, &pp);
@@ -478,7 +487,7 @@ OvpnFindPeerVPN6(POVPN_DEVICE device, IN6_ADDR addr, BOOLEAN dpc)
 
 _Use_decl_annotations_
 OvpnPeerContext*
-OvpnFindPeerTransport(POVPN_DEVICE device, PSOCKADDR sa, BOOLEAN dpc)
+OvpnFindPeerTransport(POVPN_DEVICE device, const OvpnSocket* sock, PSOCKADDR sa, BOOLEAN dpc)
 {
     if ((sa->sa_family != AF_INET) && (sa->sa_family != AF_INET6))
         return nullptr;
@@ -493,6 +502,7 @@ OvpnFindPeerTransport(POVPN_DEVICE device, PSOCKADDR sa, BOOLEAN dpc)
     }
     else {
         OvpnPeerContext p{};
+        p.Socket = const_cast<OvpnSocket*>(sock);
         if (sa->sa_family == AF_INET)
             RtlCopyMemory(&p.TransportAddrs.Remote.IPv4, sa, sizeof(SOCKADDR_IN));
         else
@@ -671,14 +681,6 @@ OvpnMPPeerAdd(_In_ POVPN_DEVICE device, _In_ const OVPN_MP_NEW_PEER* peer, ULONG
         goto done;
     }
 
-    // a received packet must name one peer
-    peerCtx = OvpnFindPeerByRxId(device, rxId, FALSE);
-    if (peerCtx != nullptr) {
-        LOG_ERROR("Rx id in use", TraceLoggingValue(rxId, "rx-id"), TraceLoggingValue(peerCtx->PeerId, "peer-id"));
-        status = STATUS_OBJECTID_EXISTS;
-        goto done;
-    }
-
     // ensure local/remote address is AF_INET or AF_INET6
     if ((peer->Local.Addr4.sin_family != AF_INET) && (peer->Local.Addr4.sin_family != AF_INET6))
     {
@@ -706,6 +708,17 @@ OvpnMPPeerAdd(_In_ POVPN_DEVICE device, _In_ const OVPN_MP_NEW_PEER* peer, ULONG
         status = (socketId == 0) ? STATUS_INVALID_DEVICE_STATE : STATUS_INVALID_PARAMETER;
         LOG_ERROR("No such socket", TraceLoggingValue(socketId, "id"));
         goto done;
+    }
+
+    // a packet arriving on the socket must name one peer
+    {
+        OvpnPeerContext* other = OvpnFindPeerByRxId(device, peerCtx->Socket, rxId, FALSE);
+        if (other != nullptr) {
+            LOG_ERROR("Rx id in use on this socket", TraceLoggingValue(rxId, "rx-id"), TraceLoggingValue(other->PeerId, "peer-id"));
+            OvpnPeerCtxRelease(other);
+            status = STATUS_OBJECTID_EXISTS;
+            goto done;
+        }
     }
 
     // assign remote transport address, in the form the socket sends to and receives from
@@ -1263,7 +1276,7 @@ done:
 NTSTATUS
 OvpnPeerHandleFloat(OVPN_DEVICE* device, OvpnPeerContext *peer, PSOCKADDR sa, BOOLEAN dpc)
 {
-    OvpnPeerContext* lookup_peer = OvpnFindPeerTransport(device, sa, dpc);
+    OvpnPeerContext* lookup_peer = OvpnFindPeerTransport(device, peer->Socket, sa, dpc);
 
     // no float?
     if (lookup_peer == peer) {
