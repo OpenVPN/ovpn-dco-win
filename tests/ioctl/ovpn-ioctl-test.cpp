@@ -22,6 +22,10 @@
 #pragma comment(lib, "iphlpapi.lib")
 
 #pragma comment(lib, "bcrypt.lib")
+#include <cfgmgr32.h>    // finding a free adapter when the first one is taken
+#include <initguid.h>
+#include <ndisguid.h>
+#pragma comment(lib, "cfgmgr32.lib")
 // CTL_CODE and friends. Included explicitly rather than relying on windows.h, which
 // leaves it out under WIN32_LEAN_AND_MEAN.
 #include <winioctl.h>
@@ -122,6 +126,25 @@ static HANDLE open_device()
     // itself worth reporting rather than hanging on.
     HANDLE h = CreateFileA(DEVICE_PATH, GENERIC_READ | GENERIC_WRITE, 0, NULL,
                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, NULL);
+    if (h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION) {
+        // the first adapter is someone else's session: try the others
+        ULONG len = 0;
+        if (CM_Get_Device_Interface_List_SizeW(&len, (LPGUID)&GUID_DEVINTERFACE_NET, NULL,
+                                               CM_GET_DEVICE_INTERFACE_LIST_PRESENT) == CR_SUCCESS) {
+            std::vector<WCHAR> list(len + 1);
+            if (CM_Get_Device_Interface_ListW((LPGUID)&GUID_DEVINTERFACE_NET, NULL, list.data(), len,
+                                              CM_GET_DEVICE_INTERFACE_LIST_PRESENT) == CR_SUCCESS) {
+                for (WCHAR* p = list.data(); *p && h == INVALID_HANDLE_VALUE; p += wcslen(p) + 1) {
+                    size_t l = wcslen(p);
+                    if (l >= 9 && !_wcsicmp(p + l - 9, L"\\ovpn-dco"))
+                        h = CreateFileW(p, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+                                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, NULL);
+                }
+            }
+        }
+        if (h == INVALID_HANDLE_VALUE)
+            SetLastError(ERROR_SHARING_VIOLATION);
+    }
     if (h == INVALID_HANDLE_VALUE) {
         DWORD err = GetLastError();
         fprintf(stderr, "cannot open %s: error %lu%s\n", DEVICE_PATH, err,
