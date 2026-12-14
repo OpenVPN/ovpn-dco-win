@@ -798,6 +798,27 @@ out:
     return status;
 }
 
+// Takes every packet off the ring, counting each as lost, and hands the ring back.
+static
+VOID
+OvpnTxConsumeAll(_In_ POVPN_DEVICE device, _In_ POVPN_TXQUEUE queue, _Inout_ NET_RING_PACKET_ITERATOR* pi)
+{
+    while (NetPacketIteratorHasAny(pi)) {
+        NET_PACKET* packet = NetPacketIteratorGetPacket(pi);
+        if (!packet->Ignore && !packet->Scratch) {
+            InterlockedIncrementNoFence(&device->Stats.LostOutDataPackets);
+        }
+        NetPacketIteratorAdvance(pi);
+    }
+    NetPacketIteratorSet(pi);
+
+    // The fragments go back too. Without this they stay ours, the fragment ring
+    // fills, and the framework stops posting packets for good - the datapath is
+    // dead from then on, even once a transport is back.
+    NET_RING* fragmentRing = NetRingCollectionGetFragmentRing(queue->Rings);
+    fragmentRing->BeginIndex = fragmentRing->EndIndex;
+}
+
 _Use_decl_annotations_
 VOID
 OvpnEvtTxQueueAdvance(NETPACKETQUEUE netPacketQueue)
@@ -812,21 +833,7 @@ OvpnEvtTxQueueAdvance(NETPACKETQUEUE netPacketQueue)
         // Nowhere to send them, so drop them and hand the ring back. Leaving them on it
         // waits for EvtTxQueueCancel, which runs when a queue is deleted and not when a
         // session ends, so the framework would poll a ring that never drains.
-        while (NetPacketIteratorHasAny(&pi)) {
-            NET_PACKET* packet = NetPacketIteratorGetPacket(&pi);
-            if (!packet->Ignore && !packet->Scratch) {
-                InterlockedIncrementNoFence(&device->Stats.LostOutDataPackets);
-            }
-            NetPacketIteratorAdvance(&pi);
-        }
-        NetPacketIteratorSet(&pi);
-
-        // The fragments go back too. Without this they stay ours, the fragment ring
-        // fills, and the framework stops posting packets for good - the datapath is
-        // dead from then on, even once a transport is back.
-        NET_RING* fragmentRing = NetRingCollectionGetFragmentRing(queue->Rings);
-        fragmentRing->BeginIndex = fragmentRing->EndIndex;
-
+        OvpnTxConsumeAll(device, queue, &pi);
         return;
     }
 
