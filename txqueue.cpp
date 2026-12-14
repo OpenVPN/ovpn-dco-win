@@ -698,6 +698,35 @@ OvpnTxWorkersStop(_In_ POVPN_TXQUEUE queue)
     }
 }
 
+// Gathers a packet's fragments into one buffer; FALSE if they exceed OVPN_DCO_MTU_MAX.
+template <class BUF>
+static __forceinline
+BOOLEAN
+OvpnTxGather(_In_ POVPN_TXQUEUE queue, _Inout_ NET_RING_FRAGMENT_ITERATOR* fi, _Inout_ BUF* buffer)
+{
+    while (NetFragmentIteratorHasAny(fi)) {
+        NET_FRAGMENT* fragment = NetFragmentIteratorGetFragment(fi);
+
+        if ((buffer->Len + fragment->ValidLength) > OVPN_DCO_MTU_MAX) {
+            LOG_WARN("Packet max length exceeded, dropping",
+                     TraceLoggingValue(buffer->Len, "currentLen"),
+                     TraceLoggingValue(fragment->ValidLength, "lenToAdd"),
+                     TraceLoggingValue(OVPN_DCO_MTU_MAX - buffer->Len, "spaceLeft"));
+            return FALSE;
+        }
+
+        NET_FRAGMENT_VIRTUAL_ADDRESS* virtualAddr = NetExtensionGetFragmentVirtualAddress(
+            &queue->VirtualAddressExtension, NetFragmentIteratorGetIndex(fi));
+
+        RtlCopyMemory(OvpnBufferPut(buffer, fragment->ValidLength),
+            (UCHAR const*)virtualAddr->VirtualAddress + fragment->Offset, fragment->ValidLength);
+
+        NetFragmentIteratorAdvance(fi);
+    }
+
+    return TRUE;
+}
+
 _Must_inspect_result_
 static
 NTSTATUS
@@ -722,28 +751,10 @@ OvpnTxProcessPacket(_In_ POVPN_DEVICE device, _In_ POVPN_TXQUEUE queue,
         goto out;
     }
 
-    // gather fragments into single buffer
-    while (NetFragmentIteratorHasAny(&fi)) {
-        // get fragment payload
-        NET_FRAGMENT* fragment = NetFragmentIteratorGetFragment(&fi);
-
-        if ((buffer->Len + fragment->ValidLength) > OVPN_DCO_MTU_MAX) {
-            LOG_WARN("Packet max length exceeded, dropping",
-                     TraceLoggingValue(buffer->Len, "currentLen"),
-                     TraceLoggingValue(fragment->ValidLength, "lenToAdd"),
-                     TraceLoggingValue(OVPN_DCO_MTU_MAX - buffer->Len, "spaceLeft"));
-            OvpnTxBufferPoolPut(buffer);
-            status = STATUS_INVALID_BUFFER_SIZE;
-            goto out;
-        }
-
-        NET_FRAGMENT_VIRTUAL_ADDRESS* virtualAddr = NetExtensionGetFragmentVirtualAddress(
-            &queue->VirtualAddressExtension, NetFragmentIteratorGetIndex(&fi));
-
-        RtlCopyMemory(OvpnBufferPut(buffer, fragment->ValidLength),
-            (UCHAR const*)virtualAddr->VirtualAddress + fragment->Offset, fragment->ValidLength);
-
-        NetFragmentIteratorAdvance(&fi);
+    if (!OvpnTxGather(queue, &fi, buffer)) {
+        OvpnTxBufferPoolPut(buffer);
+        status = STATUS_INVALID_BUFFER_SIZE;
+        goto out;
     }
 
     peer = OvpnTxFindPeer(device, buffer->Data, buffer->Len);
