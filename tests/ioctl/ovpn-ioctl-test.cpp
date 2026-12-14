@@ -2260,6 +2260,480 @@ static int run_multisocket(HANDLE h, USHORT port)
     return g_msFailed ? 1 : 0;
 }
 
+// --- packet mode
+//
+// The adapter in OVPN_MODE_PKT, with 10.199.77.1/24 on it so the real stack answers. A UDP
+// socket's sends to 10.199.77.2 must come up on reads; an ICMP echo written from .2 to .1 must
+// come back as the stack's reply. Reads are overlapped with an hEvent each, PKT_READS deep,
+// and waited on in issue order, as udco does.
+#define PKT_READS 7
+#define OVPN_PKT_WRITE_MAX_TEST (256 * 1024)    // pktmode.h's cap
+#define PKT_LOCAL 0x0AC74D01    // 10.199.77.1, the adapter's
+#define PKT_PEER  0x0AC74D02    // 10.199.77.2, the far side userspace plays
+
+static int g_pktFailed;
+
+static void pkt_check(bool ok, const char* what)
+{
+    printf("  %s %s\n", ok ? "ok  " : "FAIL", what);
+    fflush(stdout);
+    if (!ok)
+        g_pktFailed++;
+}
+
+struct PktReader {
+    HANDLE h;
+    OVERLAPPED ov[PKT_READS];
+    std::vector<UCHAR> buf[PKT_READS];
+    int next;   // the read to wait on next, in issue order
+};
+
+static DWORD pkt_issue(PktReader* r, int i, DWORD size = 64 * 1024)
+{
+    r->buf[i].assign(size, 0);
+    ResetEvent(r->ov[i].hEvent);
+    HANDLE ev = r->ov[i].hEvent;
+    memset(&r->ov[i], 0, sizeof(r->ov[i]));
+    r->ov[i].hEvent = ev;
+    DWORD got;
+    if (ReadFile(r->h, r->buf[i].data(), size, &got, &r->ov[i]))
+        return 0;
+    return GetLastError() == ERROR_IO_PENDING ? 0 : GetLastError();
+}
+
+static void pkt_reader_start(PktReader* r, HANDLE h)
+{
+    r->h = h;
+    r->next = 0;
+    for (int i = 0; i < PKT_READS; i++) {
+        memset(&r->ov[i], 0, sizeof(r->ov[i]));
+        r->ov[i].hEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
+        pkt_issue(r, i);
+    }
+}
+
+// Every packet the next read in issue order returns, or false at the deadline. The read is
+// issued again.
+static bool pkt_next(PktReader* r, DWORD ms, std::vector<std::vector<UCHAR>>* pkts, DWORD* err = NULL)
+{
+    int i = r->next;
+    if (WaitForSingleObject(r->ov[i].hEvent, ms) != WAIT_OBJECT_0)
+        return false;
+    DWORD got = 0;
+    DWORD e = GetOverlappedResult(r->h, &r->ov[i], &got, FALSE) ? 0 : GetLastError();
+    if (err)
+        *err = e;
+    for (DWORD off = 0; e == 0 && off < got; ) {
+        const UCHAR* p = &r->buf[i][off];
+        DWORD len = 0;
+        if ((p[0] >> 4) == 4 && got - off >= 20)
+            len = (p[2] << 8) | p[3];
+        else if ((p[0] >> 4) == 6 && got - off >= 40)
+            len = 40 + ((p[4] << 8) | p[5]);
+        if (len < 20 || len > got - off || OVPN_PKT_RECORD_SIZE(len) > got - off) {
+            printf("  bad packet at %lu of %lu: first byte %02x, IP length %lu\n", off, got, p[0], len);
+            g_pktFailed++;
+            break;
+        }
+        pkts->emplace_back(p, p + len);
+        off += (DWORD)OVPN_PKT_RECORD_SIZE(len);
+    }
+    pkt_issue(r, i);
+    r->next = (i + 1) % PKT_READS;
+    return true;
+}
+
+// Reads until `want` says it has had enough or `ms` passes with nothing; what was seen.
+template <class F>
+static void pkt_collect(PktReader* r, DWORD ms, F want)
+{
+    for (;;) {
+        std::vector<std::vector<UCHAR>> pkts;
+        if (!pkt_next(r, ms, &pkts))
+            return;
+        for (auto& p : pkts)
+            if (!want(p))
+                return;
+    }
+}
+
+static void pkt_reader_cancel(PktReader* r)
+{
+    for (int i = 0; i < PKT_READS; i++) {
+        CancelIoEx(r->h, &r->ov[i]);
+        DWORD got;
+        GetOverlappedResult(r->h, &r->ov[i], &got, TRUE);
+    }
+}
+
+static USHORT pkt_csum(const UCHAR* p, size_t len, ULONG sum = 0)
+{
+    for (size_t i = 0; i + 1 < len; i += 2)
+        sum += (p[i] << 8) | p[i + 1];
+    if (len & 1)
+        sum += p[len - 1] << 8;
+    while (sum >> 16)
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    return (USHORT)~sum;
+}
+
+// An ICMP echo request from the far side to the adapter, appended padded to 4 bytes.
+static void pkt_echo(std::vector<UCHAR>* out, USHORT seq, size_t payload = 32)
+{
+    size_t len = 20 + 8 + payload;
+    size_t at = out->size();
+    out->resize(at + OVPN_PKT_RECORD_SIZE(len), 0);
+    UCHAR* ip = out->data() + at;
+    ip[0] = 0x45; ip[2] = (UCHAR)(len >> 8); ip[3] = (UCHAR)len; ip[8] = 64; ip[9] = 1;
+    *(ULONG*)(ip + 12) = htonl(PKT_PEER);
+    *(ULONG*)(ip + 16) = htonl(PKT_LOCAL);
+    USHORT c = pkt_csum(ip, 20);
+    ip[10] = (UCHAR)(c >> 8); ip[11] = (UCHAR)c;
+    UCHAR* icmp = ip + 20;
+    icmp[0] = 8; icmp[4] = 0x77; icmp[5] = 0x01; icmp[6] = (UCHAR)(seq >> 8); icmp[7] = (UCHAR)seq;
+    for (size_t i = 0; i < payload; i++)
+        icmp[8 + i] = (UCHAR)i;
+    c = pkt_csum(icmp, 8 + payload);
+    icmp[2] = (UCHAR)(c >> 8); icmp[3] = (UCHAR)c;
+}
+
+// the seq of an echo reply to one of ours, else -1
+static int pkt_reply_seq(const std::vector<UCHAR>& p)
+{
+    if (p.size() < 28 || (p[0] >> 4) != 4 || p[9] != 1)
+        return -1;
+    size_t ihl = (p[0] & 15) * 4;
+    if (p.size() < ihl + 8 || ntohl(*(ULONG*)&p[16]) != PKT_PEER || p[ihl] != 0 || p[ihl + 4] != 0x77 || p[ihl + 5] != 0x01)
+        return -1;
+    return (p[ihl + 6] << 8) | p[ihl + 7];
+}
+
+// the seq a UDP datagram of ours to the far side carries, else -1
+static int pkt_udp_seq(const std::vector<UCHAR>& p, USHORT port)
+{
+    if (p.size() < 32 || (p[0] >> 4) != 4 || p[9] != 17)
+        return -1;
+    size_t ihl = (p[0] & 15) * 4;
+    if (p.size() < ihl + 12 || ntohl(*(ULONG*)&p[16]) != PKT_PEER || ntohs(*(USHORT*)&p[ihl + 2]) != port)
+        return -1;
+    return (int)ntohl(*(ULONG*)&p[ihl + 8]);
+}
+
+static DWORD pkt_write(HANDLE h, const void* buf, DWORD len)
+{
+    DWORD done = 0;
+    DWORD err = rw_dev(h, (void*)buf, len, true, &done);
+    // a write that took the packets reports all of them written
+    return (err == 0 && done != len) ? ERROR_GEN_FAILURE : err;
+}
+
+// the dco adapters not up, by interface index
+static std::vector<NET_IFINDEX> pkt_dco_down()
+{
+    std::vector<NET_IFINDEX> r;
+    PMIB_IF_TABLE2 t;
+    if (GetIfTable2(&t) != NO_ERROR)
+        return r;
+    for (ULONG i = 0; i < t->NumEntries; i++)
+        // the adapter itself, not the filter interfaces stacked on it, which share its description
+        if (!t->Table[i].InterfaceAndOperStatusFlags.FilterInterface &&
+            wcsstr(t->Table[i].Description, L"OpenVPN Data Channel Offload") &&
+            t->Table[i].MediaConnectState != MediaConnectStateConnected)
+            r.push_back(t->Table[i].InterfaceIndex);
+    FreeMibTable(t);
+    return r;
+}
+
+static NET_IFINDEX pkt_find_up(const std::vector<NET_IFINDEX>& wereDown)
+{
+    for (int tries = 0; tries < 50; tries++) {
+        for (NET_IFINDEX idx : wereDown) {
+            MIB_IF_ROW2 row = {};
+            row.InterfaceIndex = idx;
+            if (GetIfEntry2(&row) == NO_ERROR && row.MediaConnectState == MediaConnectStateConnected)
+                return idx;
+        }
+        Sleep(100);
+    }
+    return 0;
+}
+
+static DWORD pkt_addr(NET_IFINDEX idx, bool add)
+{
+    MIB_UNICASTIPADDRESS_ROW row;
+    InitializeUnicastIpAddressEntry(&row);
+    row.InterfaceIndex = idx;
+    row.Address.Ipv4.sin_family = AF_INET;
+    row.Address.Ipv4.sin_addr.s_addr = htonl(PKT_LOCAL);
+    row.OnLinkPrefixLength = 24;
+    if (!add)
+        return DeleteUnicastIpAddressEntry(&row);
+    DWORD err = CreateUnicastIpAddressEntry(&row);
+    for (int tries = 0; err == NO_ERROR && tries < 50; tries++) {
+        if (GetUnicastIpAddressEntry(&row) == NO_ERROR && row.DadState == IpDadStatePreferred)
+            break;
+        Sleep(100);
+    }
+    return err;
+}
+
+static void pkt_udp_send(SOCKET s, USHORT port, int from, int count)
+{
+    SOCKADDR_IN to = {};
+    to.sin_family = AF_INET;
+    to.sin_port = htons(port);
+    to.sin_addr.s_addr = htonl(PKT_PEER);
+    for (int i = from; i < from + count; i++) {
+        ULONG seq = htonl((ULONG)i);
+        char msg[64] = {};
+        memcpy(msg, &seq, sizeof(seq));
+        sendto(s, msg, sizeof(msg), 0, (SOCKADDR*)&to, sizeof(to));
+    }
+}
+
+// The child half of the "engine dies" check: reads parked on the inherited handle, then killed.
+static int run_packet_child(HANDLE h)
+{
+    PktReader r;
+    pkt_reader_start(&r, h);
+    printf("child: %d reads parked\n", PKT_READS);
+    fflush(stdout);
+    Sleep(INFINITE);
+    return 0;
+}
+
+static int run_packet(HANDLE* ph, USHORT port)
+{
+    HANDLE h = *ph;
+    g_pktFailed = 0;
+    printf("== packet: 10.199.77.1/24 on the adapter, userspace plays 10.199.77.2\n");
+
+    std::vector<NET_IFINDEX> wereDown = pkt_dco_down();
+
+    OVPN_SET_MODE sm;
+    sm.Mode = OVPN_MODE_PKT;
+    if (call(h, OVPN_IOCTL_SET_MODE, &sm, sizeof(sm), NULL, 0)) {
+        fprintf(stderr, "SET_MODE(PKT) refused\n");
+        return 1;
+    }
+    pkt_check(true, "SET_MODE(PKT)");
+    {
+        DWORD e = call(h, OVPN_IOCTL_SET_MODE, &sm, sizeof(sm), NULL, 0);
+        char what[96];
+        sprintf_s(what, "a second SET_MODE is ERROR_ALREADY_INITIALIZED (got %lu)", e);
+        pkt_check(e == ERROR_ALREADY_INITIALIZED, what);
+    }
+
+    OVPN_MP_START_VPN_V3 sv = {};
+    sv.ListenAddress.Addr4.sin_family = AF_INET;
+    sv.Proto = OVPN_PROTO_UDP;
+    pkt_check(call(h, OVPN_IOCTL_MP_START_VPN_V3, &sv, sizeof(sv), &sv, sizeof(sv)) != 0, "MP_START_VPN_V3 refused");
+    OVPN_STATS st;
+    pkt_check(call(h, OVPN_IOCTL_GET_STATS, NULL, 0, &st, sizeof(st)) == 0, "GET_STATS works");
+
+    {
+        OVPN_NOTIFY_EVENT ev;
+        DWORD e = call(h, OVPN_IOCTL_NOTIFY_EVENT, NULL, 0, &ev, sizeof(ev));
+        pkt_check(e != 0 && e != CALL_PENDED, "NOTIFY_EVENT refused");
+    }
+
+    {
+        std::vector<UCHAR> small(OVPN_PKT_RECORD_SIZE(OVPN_DCO_MTU_MAX) - 1);
+        pkt_check(rw_dev(h, small.data(), (DWORD)small.size(), false, NULL) == ERROR_INSUFFICIENT_BUFFER,
+                  "a read smaller than one full packet is ERROR_INSUFFICIENT_BUFFER");
+    }
+
+    NET_IFINDEX idx = pkt_find_up(wereDown);
+    pkt_check(idx != 0, "the adapter went up");
+    if (idx == 0)
+        return 1;
+    DWORD aerr = pkt_addr(idx, true);
+    {
+        char what[96];
+        sprintf_s(what, "10.199.77.1/24 on the adapter (if %lu, error %lu)", idx, aerr);
+        pkt_check(aerr == NO_ERROR || aerr == ERROR_OBJECT_ALREADY_EXISTS, what);
+    }
+
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    PktReader r;
+    pkt_reader_start(&r, h);
+
+    // --- Windows -> reads, in order
+    {
+        const int n = 200;
+        pkt_udp_send(s, port, 0, n);
+        int seen = 0, last = -1;
+        bool ordered = true;
+        pkt_collect(&r, 1000, [&](const std::vector<UCHAR>& p) {
+            int seq = pkt_udp_seq(p, port);
+            if (seq >= 0) {
+                ordered = ordered && seq == last + 1;
+                last = seq;
+                seen++;
+            }
+            return seen < n;
+        });
+        printf("  (%d/%d datagrams)\n", seen, n);
+        pkt_check(seen == n, "every UDP datagram sent to the adapter came up on a read");
+        pkt_check(ordered, "in order across reads waited on in issue order");
+    }
+
+    // --- writes -> Windows, which answers
+    {
+        std::vector<UCHAR> w;
+        pkt_echo(&w, 1);
+        pkt_check(pkt_write(h, w.data(), (DWORD)w.size()) == 0, "one echo request written");
+        bool replied = false;
+        pkt_collect(&r, 1000, [&](const std::vector<UCHAR>& p) { replied = pkt_reply_seq(p) == 1; return !replied; });
+        pkt_check(replied, "the stack's echo reply came up on a read");
+
+        w.clear();
+        for (USHORT i = 100; i < 140; i++)
+            pkt_echo(&w, i, 1 + (i % 7));     // odd lengths: padding between packets
+        pkt_check(pkt_write(h, w.data(), (DWORD)w.size()) == 0, "40 echo requests in one write");
+        int got = 0;
+        pkt_collect(&r, 1000, [&](const std::vector<UCHAR>& p) { if (pkt_reply_seq(p) >= 100) got++; return got < 40; });
+        printf("  (%d/40 replies)\n", got);
+        pkt_check(got == 40, "every one answered");
+
+        // the last packet's padding may be left off
+        w.clear();
+        pkt_echo(&w, 2, 1);
+        pkt_check(pkt_write(h, w.data(), (DWORD)(20 + 8 + 1)) == 0, "an unpadded last packet");
+        replied = false;
+        pkt_collect(&r, 1000, [&](const std::vector<UCHAR>& p) { replied = pkt_reply_seq(p) == 2; return !replied; });
+        pkt_check(replied, "and it was answered");
+    }
+
+    // --- hostile writes: refused whole, nothing of them sent
+    {
+        struct Bad { const char* what; void (*mangle)(std::vector<UCHAR>*); };
+        static const Bad bads[] = {
+            { "IP version 5", [](std::vector<UCHAR>* w) { (*w)[0] = 0x55; } },
+            { "IPv4 length 19", [](std::vector<UCHAR>* w) { (*w)[2] = 0; (*w)[3] = 19; } },
+            { "IPv4 length past the end", [](std::vector<UCHAR>* w) { size_t n = w->size() + 4; (*w)[2] = (UCHAR)(n >> 8); (*w)[3] = (UCHAR)n; } },
+            { "IPv4 length 1501", [](std::vector<UCHAR>* w) { w->resize(1504, 0); (*w)[2] = 0x05; (*w)[3] = 0xDD;   /* 1501 */ } },
+            { "IPv6 shorter than its header", [](std::vector<UCHAR>* w) { (*w)[0] = 0x60; w->resize(36); } },
+            { "IPv6 length past the end", [](std::vector<UCHAR>* w) { w->resize(64, 0); (*w)[0] = 0x60; (*w)[4] = 0; (*w)[5] = 25; } },
+            { "trailing bytes that are no packet", [](std::vector<UCHAR>* w) { w->resize(w->size() + 4, 0); } },
+        };
+        for (const Bad& b : bads) {
+            std::vector<UCHAR> w;
+            pkt_echo(&w, 9);
+            b.mangle(&w);
+            DWORD e = pkt_write(h, w.data(), (DWORD)w.size());
+            char what[128];
+            sprintf_s(what, "%s: ERROR_INVALID_PARAMETER (got %lu)", b.what, e);
+            // the trailing case leaves a good first packet, so it is refused the same way
+            pkt_check(e == ERROR_INVALID_PARAMETER, what);
+        }
+
+        std::vector<UCHAR> big(OVPN_PKT_WRITE_MAX_TEST + 4, 0);
+        pkt_check(pkt_write(h, big.data(), (DWORD)big.size()) != 0, "a write over 256 KB refused");
+
+        // a good packet then a bad one: the good one must not go either
+        std::vector<UCHAR> w;
+        pkt_echo(&w, 3);
+        size_t first = w.size();
+        pkt_echo(&w, 4);
+        w[first] = 0x55;
+        pkt_check(pkt_write(h, w.data(), (DWORD)w.size()) == ERROR_INVALID_PARAMETER, "good + bad packet refused");
+        bool leaked = false;
+        pkt_collect(&r, 700, [&](const std::vector<UCHAR>& p) { int q = pkt_reply_seq(p); leaked = leaked || q == 3 || q == 4 || q == 9; return true; });
+        pkt_check(!leaked, "nothing from a refused write reached Windows");
+    }
+
+    // --- held packets are capped
+    {
+        pkt_reader_cancel(&r);
+        OVPN_STATS before = {}, after = {};
+        call(h, OVPN_IOCTL_GET_STATS, NULL, 0, &before, sizeof(before));
+        const int n = 3000;
+        pkt_udp_send(s, port, 100000, n);
+        Sleep(300);
+        call(h, OVPN_IOCTL_GET_STATS, NULL, 0, &after, sizeof(after));
+        for (int i = 0; i < PKT_READS; i++)
+            pkt_issue(&r, i);
+        r.next = 0;
+        int held = 0;
+        pkt_collect(&r, 700, [&](const std::vector<UCHAR>& p) { if (pkt_udp_seq(p, port) >= 100000) held++; return true; });
+        printf("  (%d held, LostOutDataPackets +%d)\n", held, after.LostOutDataPackets - before.LostOutDataPackets);
+        pkt_check(held > 0 && held <= 1024, "with no read waiting, at most 1024 held");
+        LONG lost = after.LostOutDataPackets - before.LostOutDataPackets;
+        pkt_check(held < 1024 || lost > 0, "and once full, the rest counted in LostOutDataPackets");
+    }
+
+    // --- a cancelled read
+    {
+        pkt_reader_cancel(&r);
+        OVERLAPPED ov = {};
+        ov.hEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
+        std::vector<UCHAR> b(4096);
+        DWORD got;
+        ReadFile(h, b.data(), (DWORD)b.size(), &got, &ov);
+        // drain whatever Windows sends unasked, so this read is the one that parks
+        DWORD e = 0;
+        for (int i = 0; i < 20; i++) {
+            if (WaitForSingleObject(ov.hEvent, 200) != WAIT_OBJECT_0)
+                break;
+            GetOverlappedResult(h, &ov, &got, FALSE);
+            ResetEvent(ov.hEvent);
+            ReadFile(h, b.data(), (DWORD)b.size(), &got, &ov);
+        }
+        CancelIoEx(h, &ov);
+        e = GetOverlappedResult(h, &ov, &got, TRUE) ? 0 : GetLastError();
+        pkt_check(e == ERROR_OPERATION_ABORTED, "a cancelled read is ERROR_OPERATION_ABORTED");
+        CloseHandle(ov.hEvent);
+        for (int i = 0; i < PKT_READS; i++)
+            pkt_issue(&r, i);
+        r.next = 0;
+    }
+
+    // --- the engine dies with reads parked; the handle lives on in us
+    {
+        HANDLE inh;
+        DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &inh, 0, TRUE, DUPLICATE_SAME_ACCESS);
+        char exe[MAX_PATH], cmd[MAX_PATH + 64];
+        GetModuleFileNameA(NULL, exe, sizeof(exe));
+        sprintf_s(cmd, "\"%s\" --mode packet-child --handle %llu", exe, (unsigned long long)(ULONG_PTR)inh);
+        STARTUPINFOA si = { sizeof(si) };
+        PROCESS_INFORMATION pi = {};
+        BOOL started = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+        CloseHandle(inh);
+        pkt_check(started != FALSE, "child engine started with the inherited handle");
+        if (started) {
+            Sleep(1000);
+            TerminateProcess(pi.hProcess, 9);
+            WaitForSingleObject(pi.hProcess, 5000);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            pkt_check(true, "child killed with its reads parked");
+        }
+        pkt_udp_send(s, port, 200000, 10);
+        int seen = 0;
+        pkt_collect(&r, 1000, [&](const std::vector<UCHAR>& p) { if (pkt_udp_seq(p, port) >= 200000) seen++; return seen < 10; });
+        pkt_check(seen == 10, "our reads still get packets afterwards");
+    }
+
+    closesocket(s);
+    pkt_addr(idx, false);
+
+    // --- closing with reads parked completes them
+    {
+        CloseHandle(h);
+        *ph = INVALID_HANDLE_VALUE;
+        int aborted = 0;
+        for (int i = 0; i < PKT_READS; i++) {
+            if (WaitForSingleObject(r.ov[i].hEvent, 3000) == WAIT_OBJECT_0)
+                aborted++;
+        }
+        pkt_check(aborted == PKT_READS, "closing the handle completes every parked read");
+    }
+
+    printf("== packet: %s (%d failed)\n", g_pktFailed ? "FAIL" : "ok", g_pktFailed);
+    return g_pktFailed ? 1 : 0;
+}
+
 int main(int argc, char** argv)
 {
     const char* mode = "mutate";
@@ -2268,12 +2742,14 @@ int main(int argc, char** argv)
     bool packets = true;
     ULONG peerAddr = 0x7F000001;    // floatprobe's peer, overridden with --peer
     USHORT peerPort = 40000;
+    ULONG_PTR childHandle = 0;  // packet-child's inherited device handle
     g_seed = (unsigned)GetTickCount();
 
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--mode") && i + 1 < argc) mode = argv[++i];
         else if (!strcmp(argv[i], "--seed") && i + 1 < argc) g_seed = (unsigned)strtoul(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--seconds") && i + 1 < argc) seconds = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--handle") && i + 1 < argc) childHandle = (ULONG_PTR)_strtoui64(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
         // --no-churn is the same switch seen from selfsend: no peer thread, so nothing
         // ever asks for the lock exclusive
@@ -2291,7 +2767,7 @@ int main(int argc, char** argv)
                 peerAddr = ntohl(parsed.S_un.S_addr);
         }
         else {
-            fprintf(stderr, "usage: %s [--mode mutate|mutate-p2p|unknown|churn|selfsend|ctrlself|p2pselfsend|listen|floatprobe|pendingconnect|multisocket] [--seed N] [--seconds N] [--port N] [--no-packets|--no-churn]\n", argv[0]);
+            fprintf(stderr, "usage: %s [--mode mutate|mutate-p2p|unknown|churn|selfsend|ctrlself|p2pselfsend|listen|floatprobe|pendingconnect|multisocket|packet] [--seed N] [--seconds N] [--port N] [--no-packets|--no-churn]\n", argv[0]);
             return 2;
         }
     }
@@ -2302,6 +2778,9 @@ int main(int argc, char** argv)
 
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
+
+    if (!strcmp(mode, "packet-child"))
+        return run_packet_child((HANDLE)childHandle);
 
     HANDLE h = open_device();
     if (h == INVALID_HANDLE_VALUE)
@@ -2330,12 +2809,15 @@ int main(int argc, char** argv)
         rc = run_floatprobe(h, seconds, (USHORT)port, peerAddr, peerPort);
     else if (!strcmp(mode, "multisocket"))
         rc = run_multisocket(h, (USHORT)port);
+    else if (!strcmp(mode, "packet"))
+        rc = run_packet(&h, (USHORT)port);
     else {
         fprintf(stderr, "unknown mode: %s\n", mode);
         rc = 2;
     }
 
-    CloseHandle(h);
+    if (h != INVALID_HANDLE_VALUE)
+        CloseHandle(h);
     printf("done\n");
     return rc;
 }
