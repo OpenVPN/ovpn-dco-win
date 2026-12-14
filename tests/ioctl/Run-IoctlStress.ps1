@@ -97,6 +97,8 @@ $modes = @(
     # asserts: two sockets, control framing, a peer bound to socket 1, float within it
     # and none across; uses Port and Port+1
     @{ Name = 'multisocket'; Args = @('--mode', 'multisocket', '--port', "$Port") }
+    # asserts: packets both ways through the stack, refused writes, caps, cancel, engine death
+    @{ Name = 'packet';      Args = @('--mode', 'packet') }
     @{ Name = 'churn';       Args = @('--mode', 'churn', '--seconds', "$Seconds", '--port', "$Port") }
     # Last, because a driver that still sends under the device lock hangs the machine
     # here rather than failing: the run ends with the box gone, which is the finding.
