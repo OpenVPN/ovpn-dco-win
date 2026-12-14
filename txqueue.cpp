@@ -35,6 +35,7 @@
 #include "txqueue.h"
 #include "socket.h"
 #include "peer.h"
+#include "pktmode.h"
 
 static
 BOOLEAN
@@ -798,14 +799,33 @@ out:
     return status;
 }
 
-// Takes every packet off the ring, counting each as lost, and hands the ring back.
+// Packet mode: copies the packet out for userspace to read; FALSE if it was dropped.
+static
+BOOLEAN
+OvpnTxPktTake(_In_ POVPN_DEVICE device, _In_ POVPN_TXQUEUE queue, _In_ NET_RING_PACKET_ITERATOR* pi)
+{
+    NET_RING_FRAGMENT_ITERATOR fi = NetPacketIteratorGetFragments(pi);
+    OVPN_RX_BUFFER* buffer;
+    if (!NT_SUCCESS(OvpnRxBufferPoolGet(device->RxBufferPool, &buffer))) {
+        return FALSE;
+    }
+    if (!OvpnTxGather(queue, &fi, buffer)) {
+        OvpnRxBufferPoolPut(buffer);
+        return FALSE;
+    }
+    return OvpnPktHold(device, buffer);
+}
+
+// Takes every packet off the ring and hands the ring back. In packet mode each goes to
+// userspace; any not taken is counted as lost.
 static
 VOID
-OvpnTxConsumeAll(_In_ POVPN_DEVICE device, _In_ POVPN_TXQUEUE queue, _Inout_ NET_RING_PACKET_ITERATOR* pi)
+OvpnTxConsumeAll(_In_ POVPN_DEVICE device, _In_ POVPN_TXQUEUE queue, _Inout_ NET_RING_PACKET_ITERATOR* pi,
+    BOOLEAN pkt)
 {
     while (NetPacketIteratorHasAny(pi)) {
         NET_PACKET* packet = NetPacketIteratorGetPacket(pi);
-        if (!packet->Ignore && !packet->Scratch) {
+        if (!packet->Ignore && !packet->Scratch && !(pkt && OvpnTxPktTake(device, queue, pi))) {
             InterlockedIncrementNoFence(&device->Stats.LostOutDataPackets);
         }
         NetPacketIteratorAdvance(pi);
@@ -827,13 +847,19 @@ OvpnEvtTxQueueAdvance(NETPACKETQUEUE netPacketQueue)
     NET_RING_PACKET_ITERATOR pi = NetRingGetAllPackets(queue->Rings);
     POVPN_DEVICE device = OvpnGetDeviceContext(queue->Adapter->WdfDevice);
 
+    if (ReadNoFence((volatile LONG*)&device->Mode) == OVPN_MODE_PKT) {
+        OvpnTxConsumeAll(device, queue, &pi, TRUE);
+        OvpnPktDeliver(device, FALSE);
+        return;
+    }
+
     // A relaxed read is enough, it only decides whether to bother; the packets go out on
     // whichever socket their peer holds.
     if (!OvpnSocketAny(device)) {
         // Nowhere to send them, so drop them and hand the ring back. Leaving them on it
         // waits for EvtTxQueueCancel, which runs when a queue is deleted and not when a
         // session ends, so the framework would poll a ring that never drains.
-        OvpnTxConsumeAll(device, queue, &pi);
+        OvpnTxConsumeAll(device, queue, &pi, FALSE);
         return;
     }
 

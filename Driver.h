@@ -186,6 +186,15 @@ struct OVPN_DEVICE {
 
     OVPN_MODE Mode;
 
+    // OVPN_MODE_PKT: what Windows sent to the adapter, held for reads parked on PendingReadsQueue
+    EX_SPIN_LOCK PktLock;
+    _Guarded_by_(PktLock)
+    LIST_ENTRY PktHeld;
+    _Guarded_by_(PktLock)
+    ULONG PktHeldCount;
+    // packets written to Windows, against ReceivedDataPackets for what it has taken
+    ULONG PktRxWritten;
+
     IPTrie IRoutesIPV4;
     IPTrie IRoutesIPV6;
 };

@@ -158,12 +158,21 @@ typedef struct _OVPN_VERSION {
 
 typedef enum {
     OVPN_MODE_P2P,
-    OVPN_MODE_MP
+    OVPN_MODE_MP,
+    OVPN_MODE_PKT   // no peers or crypto: the adapter's packets go to and from userspace
 } OVPN_MODE;
 
 typedef struct _OVPN_SET_MODE {
     OVPN_MODE Mode;
 } OVPN_SET_MODE, * POVPN_SET_MODE;
+
+// OVPN_MODE_PKT moves IP packets with ReadFile/WriteFile, back to back, each padded to 4 bytes
+// (a write's last one need not be). A packet's length is the one in its IP header: IPv4 total
+// length, or 40 plus IPv6 payload length. A read waits for at least one packet and returns as
+// many whole packets as fit; its buffer must hold 1500 bytes. Reads are filled in the order they
+// were issued, though they may complete out of that order. A write is checked whole before any
+// of it is sent: one bad packet fails it with nothing sent.
+#define OVPN_PKT_RECORD_SIZE(len) (((size_t)(len) + 3) & ~(size_t)3)
 
 typedef struct _OVPN_MP_START_VPN {
     union {

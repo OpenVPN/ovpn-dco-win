@@ -31,6 +31,7 @@
 #include "driver.h"
 #include "trace.h"
 #include "peer.h"
+#include "pktmode.h"
 #include "uapi\ovpn-dco.h"
 #include "socket.h"
 
@@ -188,6 +189,15 @@ OvpnEvtIoRead(WDFQUEUE queue, WDFREQUEST request, size_t length)
 
     POVPN_DEVICE device = OvpnGetDeviceContext(WdfIoQueueGetDevice(queue));
 
+    // packet mode has no control channel: reads and writes carry the adapter's packets
+    if (device->Mode == OVPN_MODE_PKT) {
+        NTSTATUS status = OvpnPktRead(device, request);
+        if (status != STATUS_PENDING) {
+            WdfRequestCompleteWithInformation(request, status, 0);
+        }
+        return;
+    }
+
     // do we have pending control packets? no lock needed, we don't park the request
     LIST_ENTRY* entry = OvpnBufferQueueDequeue(device->ControlRxBufferQueue);
     if (entry == NULL) {
@@ -233,6 +243,12 @@ OvpnEvtIoWrite(WDFQUEUE queue, WDFREQUEST request, size_t length)
     NTSTATUS status = STATUS_SUCCESS;
 
     POVPN_DEVICE device = OvpnGetDeviceContext(WdfIoQueueGetDevice(queue));
+
+    if (device->Mode == OVPN_MODE_PKT) {
+        status = OvpnPktWrite(device, request);
+        WdfRequestCompleteWithInformation(request, status, NT_SUCCESS(status) ? length : 0);
+        return;
+    }
 
     OVPN_TX_BUFFER* txBuf = NULL;
 
@@ -440,6 +456,17 @@ OvpnSetMode(POVPN_DEVICE device, WDFREQUEST request)
 
         device->Mode = mode->Mode;
     }
+    else if (mode->Mode == OVPN_MODE_PKT) {
+        // a P2P socket would keep feeding the adapter behind packet mode's back
+        if (OvpnSocketAny(device)) {
+            return STATUS_INVALID_DEVICE_STATE;
+        }
+
+        OvpnPktStart(device);
+        OvpnAdapterSetLinkState(OvpnGetAdapterContext(device->Adapter), MediaConnectStateConnected);
+
+        device->Mode = mode->Mode;
+    }
     else if (mode->Mode == OVPN_MODE_P2P) {
         device->Mode = mode->Mode;
     } else {
@@ -452,6 +479,16 @@ OvpnSetMode(POVPN_DEVICE device, WDFREQUEST request)
 static BOOLEAN
 OvpnDeviceCheckMode(OVPN_MODE mode, ULONG code)
 {
+    if (mode == OVPN_MODE_PKT) {
+        switch (code) {
+        case OVPN_IOCTL_GET_VERSION:
+        case OVPN_IOCTL_GET_STATS:
+        case OVPN_IOCTL_SET_MODE:
+            return TRUE;
+        }
+        return FALSE;
+    }
+
     if (mode == OVPN_MODE_MP) {
         switch (code) {
         // all those IOCTLs are only for P2P mode
@@ -500,8 +537,13 @@ OvpnStopVPN(_In_ POVPN_DEVICE device)
     OvpnSocketRetireAll(device);
 
     KIRQL kirql = ExAcquireSpinLockExclusive(&device->SpinLock);
+    BOOLEAN const wasPkt = (device->Mode == OVPN_MODE_PKT);
     device->Mode = OVPN_MODE_P2P;
     ExReleaseSpinLockExclusive(&device->SpinLock, kirql);
+
+    if (wasPkt) {
+        OvpnPktStop(device);
+    }
 
     // the next session, client or server, chooses its own home core, if any
     WriteNoFence(&device->NicRxCpuPlus1, 0);
@@ -1161,6 +1203,8 @@ OvpnEvtDeviceAdd(WDFDRIVER wdfDriver, PWDFDEVICE_INIT deviceInit) {
     // create manual queue which handles userspace notification requests
     WDF_IO_QUEUE_CONFIG_INIT(&queueConfig, WdfIoQueueDispatchManual);
     GOTO_IF_NOT_NT_SUCCESS(done, status, WdfIoQueueCreate(wdfDevice, &queueConfig, WDF_NO_OBJECT_ATTRIBUTES, &device->PendingNotificationRequestsQueue));
+
+    InitializeListHead(&device->PktHeld);
 
     GOTO_IF_NOT_NT_SUCCESS(done, status, OvpnTxBufferPoolCreate(&device->TxBufferPool, device, &device->TxDataInFlight));
     GOTO_IF_NOT_NT_SUCCESS(done, status, OvpnRxBufferPoolCreate(&device->RxBufferPool));
