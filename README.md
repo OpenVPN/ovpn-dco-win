@@ -71,11 +71,12 @@ Your own numbers depend on your hardware, your network and the server at the oth
 | **Processors** | x64, ARM64 and x86 |
 | **Ciphers** | AES-128-GCM, AES-192-GCM, AES-256-GCM; ChaCha20-Poly1305 on Windows 11 and Server 2022 or newer |
 | **As a VPN client** | UDP and TCP |
-| **As a VPN server** | UDP (OpenVPN 2.7 or newer) |
+| **As a VPN server** | UDP (OpenVPN 2.7 or newer), on up to 32 sockets from 3.0.0 |
 | **Key handling** | Regular OpenVPN keys and the newer epoch data keys |
+| **Packet mode** | From 3.0.1: the adapter's packets go to and from your app, for a data channel in userspace |
 
-Not yet supported: a TCP server, and a server listening on more than one socket. In those
-setups OpenVPN falls back to its regular (slower) data channel automatically.
+Not yet supported: a TCP server. There OpenVPN falls back to its regular (slower) data
+channel automatically.
 
 ---
 
@@ -142,6 +143,10 @@ moves the encrypted traffic. Your app:
 Servers use the `OVPN_IOCTL_MP_*` calls instead, one peer per client, and receive
 notifications about clients (for example, a client that timed out) with
 `OVPN_IOCTL_NOTIFY_EVENT`.
+
+An app that runs its own data channel can use the adapter as a plain packet pipe instead:
+packet mode (`OVPN_MODE_PKT`) passes the adapter's packets to and from it with `ReadFile`
+and `WriteFile`, with no peers, keys or socket in the driver.
 
 **The full walkthrough — what your server must support, shipping the driver next to
 other VPN apps, every call with example code, and what the errors mean — is in the

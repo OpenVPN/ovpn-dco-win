@@ -276,6 +276,57 @@ driver reports clients that time out, disconnect or change address through
 `OVPN_IOCTL_NOTIFY_EVENT`, which you keep pending like a read. TCP servers are not
 supported yet. OpenVPN 2.7's server is the reference implementation.
 
+From 3.0.0 a server can listen on up to 32 UDP sockets. Each is added with
+`OVPN_IOCTL_MP_START_VPN_V3`, which returns its id, and closed with
+`OVPN_IOCTL_MP_STOP_SOCKET_V3` once it has no peers. A client is bound to a socket with
+`OVPN_IOCTL_MP_NEW_PEER_V3`, and control packets then carry an `OVPN_MP_CONTROL_HDR_V3`
+(the client's address, the socket, and the local address) instead of a bare address. A
+session uses either the V3 calls or `OVPN_IOCTL_MP_START_VPN`, never both.
+
+---
+
+## Packet mode, briefly
+
+From 3.0.1, an app with its own data channel (one that encrypts in userspace, or relays
+traffic some other way) can use the adapter just to get packets in and out of Windows.
+Set the mode first, on a handle that has done nothing else: `OVPN_IOCTL_SET_MODE` with
+`OVPN_MODE_PKT`. Older drivers refuse that with `ERROR_INVALID_PARAMETER`, which is also
+how to tell whether a driver has packet mode. The adapter then shows as connected, and
+the driver has no peers, keys or socket.
+
+* **Reading** with `ReadFile` returns the packets Windows sent to the adapter: bare IP
+  packets back to back, each padded to 4 bytes. There is no header; a packet's length is
+  the one in its IP header (IPv4 total length, or 40 plus the IPv6 payload length), and
+  the driver drops any packet whose IP length does not match its size. A read waits for
+  at least one packet and returns as many whole packets as fit. Its buffer must hold
+  1500 bytes; 64 KB is a good size. Walk what a read returned like this:
+
+  ```c
+  for (size_t off = 0; off < got; ) {
+      const UCHAR* p = buf + off;
+      size_t len = (p[0] >> 4) == 4 ? ((p[2] << 8) | p[3]) : 40 + ((p[4] << 8) | p[5]);
+      handle_packet(p, len);
+      off += OVPN_PKT_RECORD_SIZE(len);   // the length rounded up to 4
+  }
+  ```
+
+  Keep several reads pending: they are filled in the order you issued them, though two
+  can complete out of that order.
+* **Writing** with `WriteFile` gives Windows packets as if they arrived on the adapter,
+  laid out the same way, up to 256 KB per write; the last packet need not be padded. A
+  write is checked whole first: one packet that is not IPv4 or IPv6, or whose IP length
+  runs past the write or exceeds 1500, fails it with `ERROR_INVALID_PARAMETER`, and
+  nothing is sent.
+* **When you fall behind**, the driver holds up to 1024 packets in each direction and
+  drops the rest, counted in `OVPN_IOCTL_GET_STATS` as `LostOutDataPackets` and
+  `LostInDataPackets`. A write that had packets dropped still succeeds.
+* **Other calls**: only `OVPN_IOCTL_GET_VERSION`, `OVPN_IOCTL_GET_STATS` and
+  `OVPN_IOCTL_SET_MODE` are accepted; the rest fail with `ERROR_BAD_COMMAND`.
+* **Closing** the handle ends packet mode and completes any pending reads.
+
+The handle can be passed to another process, for example to a less privileged one that
+does the actual work; packet mode needs no rights beyond the handle itself.
+
 ---
 
 ## When something fails
@@ -285,7 +336,8 @@ supported yet. OpenVPN 2.7's server is the reference implementation.
 | `ERROR_ACCESS_DENIED` on `CreateFile` | another process has the adapter open |
 | `ERROR_BAD_COMMAND` on a call | the call is not valid in the current mode — a client call on a server adapter, or the other way round |
 | `ERROR_ALREADY_INITIALIZED` | the mode was already set, or the server socket already exists |
-| `ERROR_INSUFFICIENT_BUFFER` on `ReadFile` | your read buffer is smaller than the packet; use 2048 bytes |
+| `ERROR_INSUFFICIENT_BUFFER` on `ReadFile` | your read buffer is smaller than the packet; use 2048 bytes (in packet mode, at least 1500) |
+| `ERROR_INVALID_PARAMETER` on `WriteFile` in packet mode | a packet in the write is malformed; nothing from that write was sent |
 | `ERROR_NETNAME_DELETED` on a pending read | the keepalive timeout expired |
 | `ERROR_CONNECTION_ABORTED` on a pending read | the server closed the TCP connection |
 
